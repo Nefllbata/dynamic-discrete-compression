@@ -1,0 +1,26 @@
+experiment:
+  name: base_data
+  description: Local ImageFolder and manifest defaults; not a trainable model run.
+  comparison_group: infrastructure
+
+project:
+  output_dir: outputs/base_data
+
+data:
+  root: data/images
+  manifest_dir: data/manifests
+  image_size: 128
+  num_classes: 100
+  max_train_per_class: 200
+  max_val_per_class: 25
+  max_test_per_class: 25
+  batch_size: 32
+  num_workers: 4
+  seed: 42
+
+train:
+  seed: 42
+  amp: true
+
+model:
+  name: placeholder

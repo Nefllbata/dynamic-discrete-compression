@@ -1,0 +1,74 @@
+experiment:
+  name: static_cfrvq_192
+  description: Shared-pretrained static CA-CFRVQ with a fixed 32-group checkerboard mask.
+  comparison_group: static_dynamic_payload_matched
+
+project:
+  output_dir: outputs/static_cfrvq_192
+
+data:
+  root: data/images
+  manifest_dir: data/manifests
+  image_size: 128
+  num_classes: 100
+  max_train_per_class: 200
+  max_val_per_class: 25
+  max_test_per_class: 25
+  batch_size: 32
+  num_workers: 4
+  seed: 42
+
+train:
+  seed: 42
+  amp: true
+  epochs: 20
+  learning_rate: 0.0001
+  betas: [0.9, 0.99]
+  weight_decay: 0.0001
+  warmup_epochs: 1
+  min_learning_rate: 0.0
+  gradient_clip_norm: 1.0
+  accumulate_steps: 1
+  log_interval: 10
+  max_reconstructions: 8
+  phases:
+    coarse_epochs: 0
+    full_epochs: 0
+    dynamic_epochs: 0
+    dynamic_ramp_epochs: 0
+    static_epochs: 20
+
+loss:
+  ssim_weight: 0.2
+
+metrics:
+  dead_code_usage_threshold: 0.00001
+
+evaluation:
+  max_reconstructions: 8
+
+tokenization:
+  fixed_refinement_groups: 32
+  side_bits: 0
+
+model:
+  name: adaptive_cfrvq
+  embedding_dim: 128
+  coarse_codebook_size: 512
+  fine_codebook_size: 512
+  ema_decay: 0.99
+  commitment_beta: 0.25
+  dead_code_threshold: 1.0
+  gate:
+    initial_rate: 1.0
+    temperature: 1.0
+    threshold: 0.5
+    mode: static
+    static_rate: 0.5
+
+budget:
+  mode: target
+  target_rate_final: 0.5
+  lambda_budget_final: 10.0
+  lambda_hard: 0.01
+  lambda_tv: 0.0

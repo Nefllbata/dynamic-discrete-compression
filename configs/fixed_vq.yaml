@@ -1,0 +1,56 @@
+experiment:
+  name: fixed_vq
+  description: Independent fixed 256-token VQ-VAE baseline.
+  comparison_group: fixed_vs_adaptive
+  phase_epochs:
+    fixed_epochs: 50
+
+project:
+  output_dir: outputs/fixed_vq
+
+data:
+  root: data/images
+  manifest_dir: data/manifests
+  image_size: 128
+  num_classes: 100
+  max_train_per_class: 200
+  max_val_per_class: 25
+  max_test_per_class: 25
+  batch_size: 32
+  num_workers: 4
+  seed: 42
+
+train:
+  seed: 42
+  amp: true
+  epochs: 50
+  learning_rate: 0.0002
+  betas: [0.9, 0.99]
+  weight_decay: 0.0001
+  warmup_epochs: 1
+  min_learning_rate: 0.0
+  gradient_clip_norm: 1.0
+  accumulate_steps: 1
+  log_interval: 10
+  max_reconstructions: 8
+
+loss:
+  ssim_weight: 0.2
+
+metrics:
+  dead_code_usage_threshold: 0.00001
+
+evaluation:
+  max_reconstructions: 8
+
+tokenization:
+  payload_tokens: 256
+  side_bits: 0
+
+model:
+  name: fixed_vq
+  embedding_dim: 128
+  codebook_size: 512
+  ema_decay: 0.99
+  commitment_beta: 0.25
+  dead_code_threshold: 1.0

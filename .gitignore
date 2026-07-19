@@ -1,0 +1,19 @@
+# Python bytecode and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local environments and editor state
+.venv/
+venv/
+.env
+.env.*
+.DS_Store
+
+# Local data, generated artifacts, and checkpoints
+data/
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.npz

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+
+announce_dry_run
+require_data_root "${DATA_ROOT}"
+require_manifest_dir "${MANIFEST_DIR}"
+
+BASE_OVERRIDES=("data.root=${DATA_ROOT}" "data.manifest_dir=${MANIFEST_DIR}")
+EVALUATION_ROOT="${OUTPUT_ROOT}/evaluations"
+
+evaluate_fixed_or_static() {
+  local config="$1"
+  local name="$2"
+  local checkpoint="$3"
+  local output_dir="${EVALUATION_ROOT}/${name}/test"
+  local train_output="${OUTPUT_ROOT}/${name}"
+  local overrides=("${BASE_OVERRIDES[@]}" "project.output_dir=${train_output}")
+  require_file "${config}" "evaluation configuration"
+  require_resume_checkpoint "${checkpoint}"
+  print_config "${config}" "${overrides[@]}"
+  require_fresh_output "${output_dir}"
+  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --device "${DEVICE}" --output-dir "${output_dir}" "${overrides[@]}"
+}
+
+evaluate_dynamic() {
+  local config="$1"
+  local name="$2"
+  local checkpoint="$3"
+  local train_output="${OUTPUT_ROOT}/${name}"
+  local val_dir="${EVALUATION_ROOT}/${name}/val"
+  local test_dir="${EVALUATION_ROOT}/${name}/test"
+  local overrides=("${BASE_OVERRIDES[@]}" "project.output_dir=${train_output}")
+  require_file "${config}" "dynamic evaluation configuration"
+  require_resume_checkpoint "${checkpoint}"
+  print_config "${config}" "${overrides[@]}"
+  require_fresh_output "${val_dir}"
+  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split val --device "${DEVICE}" --calibrate-threshold --output-dir "${val_dir}" "${overrides[@]}"
+  require_fresh_output "${test_dir}"
+  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --device "${DEVICE}" --threshold-file "${val_dir}/threshold_calibration.json" --output-dir "${test_dir}" "${overrides[@]}"
+}
+
+evaluate_endpoint() {
+  local mode="$1"
+  local output_dir="${EVALUATION_ROOT}/shared_pretrain_${mode}/test"
+  local config="${REPO_ROOT}/configs/shared_adaptive_pretrain.yaml"
+  local checkpoint="${OUTPUT_ROOT}/shared_adaptive_pretrain/checkpoints/shared_pretrain.pt"
+  local overrides=("${BASE_OVERRIDES[@]}" "project.output_dir=${OUTPUT_ROOT}/shared_adaptive_pretrain")
+  require_file "${config}" "shared endpoint configuration"
+  require_resume_checkpoint "${checkpoint}"
+  print_config "${config}" "${overrides[@]}"
+  require_fresh_output "${output_dir}"
+  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --mode "${mode}" --device "${DEVICE}" --output-dir "${output_dir}" "${overrides[@]}"
+}
+
+evaluate_fixed_or_static "${REPO_ROOT}/configs/fixed_vq.yaml" fixed_vq "${OUTPUT_ROOT}/fixed_vq/checkpoints/best.pt"
+evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r025.yaml" dynamic_cfrvq_r025 "${OUTPUT_ROOT}/dynamic_cfrvq_r025/checkpoints/best.pt"
+evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r050.yaml" dynamic_cfrvq_r050 "${OUTPUT_ROOT}/dynamic_cfrvq_r050/checkpoints/best.pt"
+evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r075.yaml" dynamic_cfrvq_r075 "${OUTPUT_ROOT}/dynamic_cfrvq_r075/checkpoints/best.pt"
+evaluate_fixed_or_static "${REPO_ROOT}/configs/static_cfrvq_192.yaml" static_cfrvq_192 "${OUTPUT_ROOT}/static_cfrvq_192/checkpoints/best.pt"
+evaluate_fixed_or_static "${REPO_ROOT}/configs/static_cfrvq_200.yaml" static_cfrvq_200 "${OUTPUT_ROOT}/static_cfrvq_200/checkpoints/best.pt"
+evaluate_endpoint coarse
+evaluate_endpoint full
+
+compare_runs() {
+  local name="$1"
+  shift
+  local output_dir="${EVALUATION_ROOT}/comparisons/${name}"
+  require_fresh_output "${output_dir}"
+  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --compare "$@" --output-dir "${output_dir}"
+}
+
+compare_runs fixed_vs_dynamic_r075 "${EVALUATION_ROOT}/fixed_vq/test" "${EVALUATION_ROOT}/dynamic_cfrvq_r075/test"
+compare_runs payload_static192_vs_dynamic_r050 "${EVALUATION_ROOT}/static_cfrvq_192/test" "${EVALUATION_ROOT}/dynamic_cfrvq_r050/test"
+compare_runs total_bits_static200_vs_dynamic_r050 "${EVALUATION_ROOT}/static_cfrvq_200/test" "${EVALUATION_ROOT}/dynamic_cfrvq_r050/test"

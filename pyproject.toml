@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dynamic-discrete-compression"
+version = "0.1.0"
+description = "Data foundation for dynamic discrete image compression research."
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "torchvision>=0.15",
+    "PyYAML>=6.0",
+    "Pillow>=9.0",
+    "matplotlib>=3.6",
+    "pytorch-msssim>=1.0.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["compression*", "datasets*", "utils*", "models*", "quantizers*", "losses*", "metrics*", "training*"]
