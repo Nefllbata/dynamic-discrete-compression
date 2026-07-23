@@ -133,6 +133,13 @@ def _validate_config(config: Mapping[str, Any]) -> None:
                 f"Configuration field '{spec.path}' must be at most "
                 f"{spec.maximum}, got {value}"
             )
+    # Import lazily so the lightweight YAML loader remains usable by tools
+    # that only need the base schema.  A supplied inference section is still
+    # validated at load time with the full dotted-path diagnostics required for
+    # official token generation.
+    from inference.profile import validate_inference_config
+
+    validate_inference_config(config)
 
 
 def load_config(

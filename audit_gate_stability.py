@@ -14,6 +14,9 @@ from typing import Any
 import numpy as np
 import torch
 
+from inference.canonical import canonical_collect_gate_scores
+from models.adaptive_cfrvq import AdaptiveCFRVQ
+
 
 def collect_gate_scores(
     model: Any,
@@ -21,6 +24,7 @@ def collect_gate_scores(
     *,
     device: torch.device,
     amp: bool = False,
+    canonical: bool = False,
 ) -> tuple[list[str], np.ndarray]:
     """Collect ordered 8-by-8 gate probabilities without updating model state.
 
@@ -31,6 +35,10 @@ def collect_gate_scores(
     """
     if amp and device.type != "cuda":
         raise ValueError("AMP gate diagnostics require a CUDA device")
+    if canonical and amp:
+        raise ValueError("canonical gate diagnostics cannot enable AMP")
+    if canonical and not isinstance(model, AdaptiveCFRVQ):
+        raise ValueError("canonical gate diagnostics require AdaptiveCFRVQ")
     prior_training = bool(model.training)
     sample_ids: list[str] = []
     batches: list[np.ndarray] = []
@@ -48,9 +56,17 @@ def collect_gate_scores(
                     raise ValueError("loader batch id must be a sequence of sample IDs")
                 if len(ids) != images.shape[0] or any(not isinstance(item, str) or not item for item in ids):
                     raise ValueError("loader batch must contain one nonempty string id per image")
-                with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp):
-                    output = model(images.to(device=device, dtype=torch.float32), gate_mode="dynamic", threshold=0.5)
-                probabilities = getattr(output, "gate_probs", None)
+                if canonical:
+                    records = canonical_collect_gate_scores(
+                        model,
+                        images.to(device=device, dtype=torch.float32),
+                        list(ids),
+                    )
+                    probabilities = torch.cat([record.gate_scores for record in records], dim=0)
+                else:
+                    with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp):
+                        output = model(images.to(device=device, dtype=torch.float32), gate_mode="dynamic", threshold=0.5)
+                    probabilities = getattr(output, "gate_probs", None)
                 if (
                     not isinstance(probabilities, torch.Tensor)
                     or probabilities.ndim != 4

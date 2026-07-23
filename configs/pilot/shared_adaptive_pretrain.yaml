@@ -6,6 +6,13 @@ experiment:
 project:
   output_dir: outputs/pilot/shared
 
+inference:
+  profile: canonical
+  canonical_microbatch_size: 1
+  require_float32_model: true
+  allow_legacy_threshold_file: false
+  official_metrics_from_packets: true
+
 data:
   root: data/images
   manifest_dir: data/manifests/pilot

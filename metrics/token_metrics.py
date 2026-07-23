@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import hashlib
+import json
 import math
 from numbers import Real
 
@@ -39,6 +41,35 @@ class ThresholdCalibration:
     threshold: float
     hard_rate: float
     average_tokens: float
+
+
+def canonical_score_set_hash(
+    records: Sequence[tuple[str, str, torch.Tensor]],
+) -> str:
+    """Hash canonical validation scores after stable sample-ID ordering.
+
+    Each tuple is ``(sample_id, input_tensor_hash, gate_scores)``.  Including
+    transformed-input provenance makes an accidental preprocessing difference
+    distinguishable from a numerical gate-inference difference, while avoiding
+    any dependence on an outer DataLoader batch layout.
+    """
+    if isinstance(records, (str, bytes)) or not isinstance(records, Sequence) or not records:
+        raise ValueError("canonical score records must be a nonempty sequence")
+    normalized: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for sample_id, input_hash, scores in records:
+        if not isinstance(sample_id, str) or not sample_id:
+            raise ValueError("canonical score record sample_id must be a non-empty string")
+        if sample_id in seen:
+            raise ValueError(f"duplicate canonical score sample_id '{sample_id}'")
+        if not isinstance(input_hash, str) or not input_hash:
+            raise ValueError("canonical score record input_tensor_hash must be a non-empty string")
+        _validate_gate_probs(scores)
+        seen.add(sample_id)
+        value = scores.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        normalized.append((sample_id, input_hash, value.numpy().tobytes(order="C").hex()))
+    encoded = json.dumps(sorted(normalized), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _validate_numeric_vector(value: torch.Tensor, name: str) -> None:
@@ -332,6 +363,7 @@ def _validate_thresholds(values: Sequence[float]) -> tuple[float, ...]:
 __all__ = [
     "ThresholdCalibration",
     "TokenMetricOutput",
+    "canonical_score_set_hash",
     "calibrate_gate_probabilities",
     "deterministic_static_mask",
     "ema_usage",

@@ -27,6 +27,13 @@ BASE_CONFIG: dict[str, Any] = {
         "comparison_group": "infrastructure",
     },
     "project": {"output_dir": "outputs/base_data"},
+    "inference": {
+        "profile": "canonical",
+        "canonical_microbatch_size": 1,
+        "require_float32_model": True,
+        "allow_legacy_threshold_file": False,
+        "official_metrics_from_packets": True,
+    },
     "data": {
         "root": "data/images",
         "manifest_dir": "data/manifests",

@@ -28,6 +28,11 @@ echo "Pilot root: ${PILOT_ROOT}"
 echo "Baseline root: ${BASELINE_ROOT}"
 echo "Device: ${DEVICE}"
 echo "Output: ${AUDIT_DIR}"
+if [[ "${DEVICE}" == cuda* ]]; then
+  # The formal gate-stability collector is canonical FP32; set the workspace
+  # before Python starts rather than accepting a nondeterministic warning.
+  export CUBLAS_WORKSPACE_CONFIG=:4096:8
+fi
 run_command "${PYTHON}" audit_pilot.py \
   --pilot-root "${PILOT_ROOT}" \
   --baseline-root "${BASELINE_ROOT}" \

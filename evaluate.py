@@ -5,31 +5,50 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import csv
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
 import math
+import os
 from numbers import Real
 from pathlib import Path
+import subprocess
 from typing import Any
 
 import torch
 from torch.utils.data import DataLoader
 
 from compression.bitrate import adaptive_token_bitrate, fixed_token_bitrate, serialized_bits
-from compression.format import TokenPacket, load_packet, model_hash_for_adaptive
+from compression.format import TokenPacket, load_packet, model_hash_for_adaptive, save_packet
+from compression.provenance import (
+    TokenRecord,
+    canonical_json_sha256,
+    file_sha256,
+    packet_semantic_hash,
+    token_set_manifest_hash,
+)
 from datasets.image_folder import build_dataloaders
 from losses.reconstruction import reconstruction_loss
 from metrics.image_metrics import dead_code_fraction, image_metrics
 from metrics.token_metrics import (
     ThresholdCalibration,
+    canonical_score_set_hash,
     calibrate_gate_probabilities,
     deterministic_static_mask,
     ema_usage,
 )
 from models.adaptive_cfrvq import AdaptiveCFRVQ, AdaptiveOutput
 from models.vqvae import FixedVQVAE, FixedVQOutput
+from inference.canonical import (
+    CanonicalGateRecord,
+    canonical_collect_gate_scores,
+    canonical_decode_packets,
+    canonical_direct_reconstruction_batch,
+    canonical_encode_batch,
+)
+from inference.profile import canonical_profile, profile_from_config, validate_inference_config
 from train import build_model
 from utils.checkpoint import load_checkpoint, validate_checkpoint_compatibility
 from utils.config import load_config
@@ -37,6 +56,9 @@ from utils.logging import configure_console_logger
 
 
 _SPLITS = frozenset({"train", "val", "test"})
+THRESHOLD_SCHEMA_VERSION = 2
+_THRESHOLD_COMPARISON_OPERATOR = ">="
+_THRESHOLD_SCORE_DOMAIN = "gate_probability"
 _ADAPTIVE_MODES = frozenset({"coarse", "full", "dynamic", "static"})
 _EVALUATION_MODES = frozenset({"fixed_vq", *_ADAPTIVE_MODES, "decode_from_saved_tokens"})
 _PER_IMAGE_FIELDS = (
@@ -141,6 +163,18 @@ def calibrate_gate_threshold(
         hasattr(model, "eval") and hasattr(model, "train") and callable(model)
     ):
         raise ValueError("model must provide eval(), train(), and adaptive gate outputs")
+    # Production calibration is intentionally canonical and goes through the
+    # complete B=1 model route.  Keep the tiny probability-only fallback for
+    # pure metric unit tests, which do not represent a deployable model.
+    if isinstance(model, AdaptiveCFRVQ):
+        calibration, _records = _canonical_calibrate_gate_threshold(
+            model,
+            val_loader,
+            target_rate=target_rate,
+            candidate_thresholds=candidate_thresholds,
+        )
+        return calibration
+
     prior_training = bool(getattr(model, "training", False))
     probability_batches: list[torch.Tensor] = []
     model_device = _module_device(model)
@@ -171,6 +205,46 @@ def calibrate_gate_threshold(
     )
 
 
+def _canonical_calibrate_gate_threshold(
+    model: AdaptiveCFRVQ,
+    val_loader: DataLoader[Any] | Sequence[Mapping[str, object]],
+    *,
+    target_rate: float,
+    candidate_thresholds: Sequence[float] | None,
+) -> tuple[ThresholdCalibration, list[CanonicalGateRecord]]:
+    """Collect validation scores through the canonical B=1 route and sort IDs."""
+    records: list[CanonicalGateRecord] = []
+    model_device = _module_device(model)
+    if model_device is None:  # pragma: no cover - adaptive model always has params
+        raise ValueError("adaptive model has no parameter device")
+    for batch in val_loader:
+        if not isinstance(batch, Mapping) or "image" not in batch:
+            raise ValueError("validation loader batches must contain an image tensor")
+        images = batch["image"]
+        if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[0] == 0:
+            raise ValueError("validation loader image batches must be nonempty NCHW tensors")
+        raw_ids = batch.get("id")
+        if isinstance(raw_ids, Sequence) and not isinstance(raw_ids, (str, bytes)):
+            sample_ids = _string_sequence(raw_ids, "id", images.shape[0])
+        else:
+            sample_ids = [str(len(records) + index) for index in range(images.shape[0])]
+        records.extend(canonical_collect_gate_scores(model, images.to(model_device), sample_ids))
+    if not records:
+        raise ValueError("validation loader produced no batches for threshold calibration")
+    ordered = sorted(records, key=lambda record: record.sample_id)
+    if len({record.sample_id for record in ordered}) != len(ordered):
+        raise ValueError("validation gate calibration sample IDs must be unique")
+    probabilities = torch.cat([record.gate_scores for record in ordered], dim=0)
+    return (
+        calibrate_gate_probabilities(
+            probabilities,
+            target_rate=target_rate,
+            candidate_thresholds=candidate_thresholds,
+        ),
+        ordered,
+    )
+
+
 def evaluate_checkpoint(
     config: Mapping[str, Any],
     checkpoint_path: str | Path,
@@ -186,6 +260,9 @@ def evaluate_checkpoint(
     tokens_path: str | Path | None = None,
     strict_manifest_hash: bool = False,
     lpips: bool = False,
+    inference_profile: str | None = None,
+    official: bool = False,
+    allow_dirty_git: bool = False,
 ) -> EvaluationResult:
     """Evaluate a compatible fixed/adaptive checkpoint without model updates.
 
@@ -196,9 +273,22 @@ def evaluate_checkpoint(
     sample IDs exactly.
     """
     active_config = _as_plain_config(config)
+    validate_inference_config(active_config)
     selected_split = _validate_split(split)
     runtime_device = _resolve_device(device)
     selected_mode = _resolve_evaluation_mode(active_config, gate_mode, tokens_path)
+    selected_profile = profile_from_config(active_config).name if inference_profile is None else inference_profile
+    if selected_profile not in {"canonical", "fast"}:
+        raise ValueError("inference_profile must be 'canonical' or 'fast'")
+    _validate_official_request(
+        official=official,
+        profile_name=selected_profile,
+        selected_mode=selected_mode,
+        threshold_file=threshold_file,
+        calibrate_threshold=calibrate_threshold,
+        git_dirty=_git_is_dirty(),
+        allow_dirty_git=allow_dirty_git,
+    )
     if calibrate_threshold and selected_split != "val":
         raise ValueError("threshold calibration is allowed only on the validation split")
     if calibrate_threshold and selected_mode != "dynamic":
@@ -207,6 +297,8 @@ def evaluate_checkpoint(
         raise ValueError("decode_from_saved_tokens evaluation requires tokens_path")
 
     checkpoint_payload = load_checkpoint(checkpoint_path, map_location="cpu")
+    checkpoint_sha256 = file_sha256(checkpoint_path)
+    active_config["_runtime_checkpoint_sha256"] = checkpoint_sha256
     checkpoint_config = checkpoint_payload["config"]
     if not isinstance(checkpoint_config, Mapping):  # Defensive after checkpoint validation.
         raise ValueError("checkpoint config must be a mapping")
@@ -234,10 +326,13 @@ def evaluate_checkpoint(
     metrics_path = destination / "metrics.json"
     per_image_path = destination / "per_image.csv"
     calibration_path: Path | None = None
+    packet_dir: Path | None = None
+    official_packet_records: list[TokenRecord] = []
+    direct_packet_max_abs_error = 0.0
 
     resolved_threshold: float | None = None
     if selected_mode == "dynamic":
-        resolved_threshold, calibration = _resolve_dynamic_threshold(
+        resolved_threshold, calibration, calibration_records = _resolve_dynamic_threshold(
             config=active_config,
             model=model,
             loader=loader,
@@ -253,26 +348,24 @@ def evaluate_checkpoint(
         )
         if calibration is not None:
             calibration_path = destination / "threshold_calibration.json"
+            assert isinstance(model, AdaptiveCFRVQ)
+            if calibration_records is None:  # pragma: no cover - resolver invariant
+                raise RuntimeError("canonical calibration records were not retained")
             _write_json(
                 calibration_path,
-                {
-                    "split": "val",
-                    "target_rate": _target_rate(active_config),
-                    "calibration_method": (
-                        "empirical_order_statistic"
-                        if candidate_thresholds is None
-                        else "explicit_candidates"
-                    ),
-                    "candidate_thresholds": (
-                        [] if candidate_thresholds is None else list(_threshold_candidates(candidate_thresholds))
-                    ),
-                    "threshold": calibration.threshold,
-                    "actual_average_hard_rate": calibration.hard_rate,
-                    "average_tokens": calibration.average_tokens,
-                    "manifest_hash": manifest_hash,
-                    "manifest_bundle_hash": manifest_bundle_hash,
-                    "checkpoint_model_hash": checkpoint_model_hash,
-                },
+                _build_threshold_calibration_payload(
+                    threshold=calibration.threshold,
+                    hard_rate=calibration.hard_rate,
+                    average_tokens=calibration.average_tokens,
+                    target_rate=_target_rate(active_config),
+                    model_hash=checkpoint_model_hash,
+                    checkpoint_sha256=checkpoint_sha256,
+                    validation_manifest_hash=manifest_hash,
+                    manifest_bundle_hash=manifest_bundle_hash,
+                    input_score_set_hash=_gate_score_set_hash(calibration_records),
+                    git_commit=_git_commit(),
+                    cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+                ),
             )
 
     static_mask = _static_mask_from_config(active_config, runtime_device) if selected_mode == "static" else None
@@ -318,25 +411,57 @@ def evaluate_checkpoint(
                     reconstruction = output.reconstruction
                 else:
                     assert isinstance(model, AdaptiveCFRVQ)
-                    output = model(
-                        images,
-                        gate_mode=selected_mode,
-                        threshold=0.5 if resolved_threshold is None else resolved_threshold,
-                        static_mask=static_mask,
-                    )
-                    batch_rows = _adaptive_rows(
-                        output=output,
-                        model_name="adaptive_cfrvq",
-                        split=selected_split,
-                        gate_mode=selected_mode,
-                        threshold=resolved_threshold,
-                        sample_ids=sample_ids,
-                        paths=paths,
-                        targets=images,
-                        kc=model.coarse_codebook_size,
-                        kf=model.fine_codebook_size,
-                    )
-                    reconstruction = output.reconstruction
+                    if selected_mode == "dynamic" and selected_profile == "canonical" and official:
+                        assert resolved_threshold is not None
+                        packets = canonical_encode_batch(model, images, resolved_threshold, sample_ids)
+                        direct = canonical_direct_reconstruction_batch(model, images, resolved_threshold)
+                        reconstruction = canonical_decode_packets(model, packets)
+                        difference = float((direct - reconstruction).abs().max().item())
+                        direct_packet_max_abs_error = max(direct_packet_max_abs_error, difference)
+                        if official and difference != 0.0:
+                            raise RuntimeError(
+                                "official canonical direct and TokenPacket reconstructions differ "
+                                f"(max_abs_error={difference})"
+                            )
+                        if packet_dir is None:
+                            packet_dir = destination / "tokens"
+                            packet_dir.mkdir(parents=True, exist_ok=False)
+                        packet_pairs: list[tuple[TokenPacket, Path]] = []
+                        for sample_id, packet in zip(sample_ids, packets, strict=True):
+                            assert packet_dir is not None
+                            packet_path = save_packet(packet_dir / f"{sample_id}.npz", packet)
+                            packet_pairs.append((packet, packet_path))
+                            official_packet_records.append(TokenRecord(sample_id, packet))
+                        batch_rows = _decoded_packet_rows(
+                            model_name="adaptive_cfrvq",
+                            split=selected_split,
+                            sample_ids=sample_ids,
+                            paths=paths,
+                            packets=packet_pairs,
+                            reconstruction=reconstruction,
+                            targets=images,
+                            source_gate_mode="dynamic",
+                        )
+                    else:
+                        output = model(
+                            images,
+                            gate_mode=selected_mode,
+                            threshold=0.5 if resolved_threshold is None else resolved_threshold,
+                            static_mask=static_mask,
+                        )
+                        batch_rows = _adaptive_rows(
+                            output=output,
+                            model_name="adaptive_cfrvq",
+                            split=selected_split,
+                            gate_mode=selected_mode,
+                            threshold=resolved_threshold,
+                            sample_ids=sample_ids,
+                            paths=paths,
+                            targets=images,
+                            kc=model.coarse_codebook_size,
+                            kf=model.fine_codebook_size,
+                        )
+                        reconstruction = output.reconstruction
 
                 _validate_reconstruction_batch(reconstruction, images)
                 # Retain historic aggregate loss fields without making any loss
@@ -372,7 +497,28 @@ def evaluate_checkpoint(
         checkpoint_model_hash=checkpoint_model_hash,
         lpips_status=lpips_status,
     )
+    metrics["official"] = bool(official)
+    metrics["metric_source"] = "token_packet_decode" if official else "direct_or_saved_token"
+    metrics["inference_profile"] = selected_profile
+    metrics["checkpoint_sha256"] = checkpoint_sha256
+    metrics["git_commit"] = _git_commit()
+    metrics["git_dirty"] = _git_is_dirty()
+    metrics["direct_packet_max_abs_error"] = direct_packet_max_abs_error if selected_mode == "dynamic" and selected_profile == "canonical" else None
+    if official_packet_records:
+        metrics["token_set_manifest_hash"] = token_set_manifest_hash(official_packet_records)
+    if threshold_file is not None:
+        metrics["threshold_file_hash"] = file_sha256(threshold_file)
     _write_json(metrics_path, metrics)
+    if official and selected_mode == "dynamic":
+        _write_json(
+            destination / "diagnostic_direct_metrics.json",
+            {
+                "diagnostic_only": True,
+                "metric_source": "direct_canonical_forward",
+                "direct_packet_max_abs_error": direct_packet_max_abs_error,
+                "official_metric_source": "token_packet_decode",
+            },
+        )
     logger.info(
         "Evaluated model=%s split=%s mode=%s images=%d mse=%.6f psnr=%s ssim=%.6f",
         metrics["model_name"],
@@ -543,7 +689,7 @@ def _resolve_dynamic_threshold(
     manifest_bundle_hash: str,
     strict_manifest_hash: bool,
     logger: logging.Logger,
-) -> tuple[float, ThresholdCalibration | None]:
+) -> tuple[float, ThresholdCalibration | None, list[CanonicalGateRecord] | None]:
     """Resolve dynamic threshold from explicit, validation-file, or calibration input."""
     if not isinstance(model, AdaptiveCFRVQ):
         raise ValueError("dynamic evaluation requires an AdaptiveCFRVQ model")
@@ -552,37 +698,47 @@ def _resolve_dynamic_threshold(
     if calibrate_threshold and (threshold is not None or threshold_file is not None):
         raise ValueError("calibration cannot be combined with threshold or threshold_file")
     if calibrate_threshold:
-        calibration = calibrate_gate_threshold(
+        calibration, records = _canonical_calibrate_gate_threshold(
             model,
             loader,
             target_rate=_target_rate(config),
-            candidate_thresholds=(
-                None
-                if candidate_thresholds is None
-                else _threshold_candidates(candidate_thresholds)
-            ),
+            candidate_thresholds=(None if candidate_thresholds is None else _threshold_candidates(candidate_thresholds)),
         )
-        return calibration.threshold, calibration
+        return calibration.threshold, calibration, records
     if threshold is not None:
-        return _validate_probability(threshold, "threshold"), None
+        return _validate_probability(threshold, "threshold"), None, None
     if threshold_file is not None:
         payload = _load_threshold_file(threshold_file)
-        if payload.get("split") != "val":
-            raise ValueError("threshold_file must originate from validation calibration")
-        saved_manifest_hash = payload.get("manifest_bundle_hash", payload.get("manifest_hash"))
-        current_manifest_hash = manifest_bundle_hash if "manifest_bundle_hash" in payload else manifest_hash
-        if isinstance(saved_manifest_hash, str) and saved_manifest_hash != current_manifest_hash:
-            message = "threshold calibration manifest hash differs from the evaluated manifest"
+        checkpoint_sha256 = _active_checkpoint_sha256(config)
+        # ``evaluate_checkpoint`` installs the actual checkpoint hash in this
+        # private config field before resolving.  It avoids extending frozen
+        # public model/checkpoint interfaces while keeping validation strict.
+        expected_checkpoint_sha256 = checkpoint_sha256
+        if expected_checkpoint_sha256 is None:
+            raise RuntimeError("internal checkpoint SHA-256 provenance was not initialized")
+        allow_legacy = _allow_legacy_threshold_file(config)
+        try:
+            return (
+                _validate_threshold_payload(
+                    payload,
+                    expected_model_hash=model_hash_for_adaptive(model),
+                    expected_checkpoint_sha256=expected_checkpoint_sha256,
+                    expected_manifest_bundle_hash=manifest_bundle_hash,
+                    allow_legacy=allow_legacy,
+                ),
+                None,
+                None,
+            )
+        except ValueError:
             if strict_manifest_hash:
-                raise ValueError(message)
-            logger.warning(message)
-        return _validate_probability(payload.get("threshold"), "threshold_file.threshold"), None
+                raise
+            raise
     if split == "test":
         raise ValueError(
             "dynamic test evaluation requires a calibrated threshold_file or explicit threshold"
         )
     gate = _model_gate(config)
-    return _validate_probability(gate.get("threshold"), "model.gate.threshold"), None
+    return _validate_probability(gate.get("threshold"), "model.gate.threshold"), None, None
 
 
 def _fixed_rows(
@@ -801,6 +957,27 @@ def _aggregate_metrics(
     return metrics
 
 
+def _validate_official_request(
+    *,
+    official: bool,
+    profile_name: str,
+    selected_mode: str,
+    threshold_file: str | Path | None,
+    calibrate_threshold: bool,
+    git_dirty: bool,
+    allow_dirty_git: bool,
+) -> None:
+    """Reject noncanonical/dirty shortcut paths before any evaluator writes."""
+    if not official:
+        return
+    if profile_name != "canonical":
+        raise ValueError("official evaluation requires canonical inference profile")
+    if git_dirty and not allow_dirty_git:
+        raise ValueError("official evaluation refuses a dirty git worktree; pass --allow-dirty-git to override")
+    if selected_mode == "dynamic" and (threshold_file is None or calibrate_threshold):
+        raise ValueError("official dynamic evaluation requires a schema-v2 validation threshold file")
+
+
 def _resolve_evaluation_mode(
     config: Mapping[str, Any],
     requested_mode: str | None,
@@ -959,6 +1136,142 @@ def _load_threshold_file(path: str | Path) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise ValueError("threshold calibration file must contain a JSON object")
     return payload
+
+
+def _build_threshold_calibration_payload(
+    *,
+    threshold: float,
+    hard_rate: float,
+    average_tokens: float,
+    target_rate: float,
+    model_hash: str,
+    checkpoint_sha256: str,
+    validation_manifest_hash: str,
+    manifest_bundle_hash: str,
+    input_score_set_hash: str,
+    git_commit: str | None,
+    cublas_workspace_config: str | None,
+) -> dict[str, Any]:
+    """Create the immutable schema-v2 threshold calibration provenance object."""
+    value = _validate_probability(threshold, "threshold")
+    return {
+        "schema_version": THRESHOLD_SCHEMA_VERSION,
+        "split": "val",
+        "threshold": value,
+        "threshold_hex": value.hex(),
+        "comparison_operator": _THRESHOLD_COMPARISON_OPERATOR,
+        "score_domain": _THRESHOLD_SCORE_DOMAIN,
+        "target_rate": _validate_probability(target_rate, "target_rate"),
+        "achieved_validation_rate": float(hard_rate),
+        "average_validation_tokens": float(average_tokens),
+        # Compatibility aliases retained for existing reader scripts.  Schema
+        # v2 callers should prefer the explicit validation-qualified names.
+        "actual_average_hard_rate": float(hard_rate),
+        "average_tokens": float(average_tokens),
+        "model_hash": model_hash,
+        "checkpoint_model_hash": model_hash,
+        "checkpoint_sha256": checkpoint_sha256,
+        "validation_manifest_hash": validation_manifest_hash,
+        "manifest_bundle_hash": manifest_bundle_hash,
+        "git_commit": git_commit,
+        "inference_profile": asdict(canonical_profile()),
+        "CUBLAS_WORKSPACE_CONFIG": cublas_workspace_config,
+        "input_score_set_hash": input_score_set_hash,
+        "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _validate_threshold_payload(
+    payload: Mapping[str, Any],
+    *,
+    expected_model_hash: str,
+    expected_checkpoint_sha256: str,
+    expected_manifest_bundle_hash: str | None,
+    allow_legacy: bool,
+) -> float:
+    """Validate canonical v2 threshold provenance before official tokenization."""
+    if payload.get("schema_version") != THRESHOLD_SCHEMA_VERSION:
+        if not allow_legacy:
+            raise ValueError(
+                "threshold calibration must use schema v2 canonical provenance; "
+                "pass --allow-legacy-threshold-file only for non-official compatibility"
+            )
+        return _validate_probability(payload.get("threshold"), "threshold_file.threshold")
+    if payload.get("split") != "val":
+        raise ValueError("threshold_file must originate from validation calibration")
+    threshold = _validate_probability(payload.get("threshold"), "threshold_file.threshold")
+    threshold_hex = payload.get("threshold_hex")
+    if not isinstance(threshold_hex, str):
+        raise ValueError("threshold_file.threshold_hex must be a string")
+    try:
+        reconstructed = float.fromhex(threshold_hex)
+    except ValueError as error:
+        raise ValueError("threshold_file.threshold_hex is invalid") from error
+    if reconstructed != threshold:
+        raise ValueError("threshold_file threshold and threshold_hex do not match")
+    if payload.get("comparison_operator") != _THRESHOLD_COMPARISON_OPERATOR:
+        raise ValueError("threshold_file comparison_operator is incompatible with canonical >= gating")
+    if payload.get("score_domain") != _THRESHOLD_SCORE_DOMAIN:
+        raise ValueError("threshold_file score_domain is incompatible with gate probabilities")
+    profile = payload.get("inference_profile")
+    if profile != asdict(canonical_profile()):
+        raise ValueError("threshold_file was not calibrated with the canonical inference profile")
+    checks: list[tuple[str, str]] = [
+        ("model_hash", expected_model_hash),
+        ("checkpoint_sha256", expected_checkpoint_sha256),
+    ]
+    if expected_manifest_bundle_hash is not None:
+        checks.append(("manifest_bundle_hash", expected_manifest_bundle_hash))
+    for field, expected in checks:
+        if payload.get(field) != expected:
+            raise ValueError(f"threshold_file {field} does not match the current evaluation provenance")
+    return threshold
+
+
+def _gate_score_set_hash(records: Sequence[CanonicalGateRecord]) -> str:
+    """Hash canonical validation IDs, transformed inputs, and FP32 gate scores."""
+    return canonical_score_set_hash(
+        [(record.sample_id, record.input_tensor_hash, record.gate_scores) for record in records]
+    )
+
+
+def _git_commit() -> str | None:
+    """Return the local source commit if available, without exposing any path."""
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip() or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _git_is_dirty() -> bool:
+    """Return whether source files differ from the current local commit."""
+    try:
+        return bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return True
+
+
+def _allow_legacy_threshold_file(config: Mapping[str, Any]) -> bool:
+    """Read the explicit non-official legacy threshold compatibility switch."""
+    inference = config.get("inference")
+    if not isinstance(inference, Mapping):
+        return False
+    value = inference.get("allow_legacy_threshold_file", False)
+    if not isinstance(value, bool):
+        raise TypeError("Configuration field 'inference.allow_legacy_threshold_file' must be bool")
+    return value
+
+
+def _active_checkpoint_sha256(config: Mapping[str, Any]) -> str | None:
+    """Read an evaluator-private provenance value populated after loading a checkpoint."""
+    value = config.get("_runtime_checkpoint_sha256")
+    return value if isinstance(value, str) else None
 
 
 def _target_rate(config: Mapping[str, Any]) -> float:
@@ -1348,6 +1661,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tokens", help="Saved TokenPacket file/directory for independent decode evaluation")
     parser.add_argument("--strict-manifest-hash", action="store_true", help="Reject threshold files from a different manifest")
     parser.add_argument("--lpips", action="store_true", help="Request optional LPIPS only when local dependencies/weights exist")
+    parser.add_argument("--inference-profile", choices=("canonical", "fast"), help="Canonical is required for official dynamic metrics")
+    parser.add_argument("--official", action="store_true", help="Measure official dynamic quality from decoded TokenPackets")
+    parser.add_argument("--allow-dirty-git", action="store_true", help="Explicitly allow non-reproducible official evaluation")
+    parser.add_argument("--allow-legacy-threshold-file", action="store_true", help="Allow legacy threshold JSON only for non-official compatibility")
     parser.add_argument("--compare", nargs="+", help="Two or more evaluation directories to compare")
     parser.add_argument("overrides", nargs="*", metavar="KEY=VALUE")
     return parser.parse_args(argv)
@@ -1365,6 +1682,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.config or not args.checkpoint or not args.split:
         raise ValueError("evaluation requires --config, --checkpoint, and --split")
     config = load_config(args.config, overrides=args.overrides)
+    if args.allow_legacy_threshold_file:
+        inference = config.get("inference")
+        if not isinstance(inference, dict):
+            raise ValueError("--allow-legacy-threshold-file requires an inference config mapping")
+        inference["allow_legacy_threshold_file"] = True
+    if args.official and args.allow_legacy_threshold_file:
+        raise ValueError("official evaluation cannot use a legacy threshold file")
     evaluate_checkpoint(
         config,
         args.checkpoint,
@@ -1379,6 +1703,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         tokens_path=args.tokens,
         strict_manifest_hash=args.strict_manifest_hash,
         lpips=args.lpips,
+        inference_profile=args.inference_profile,
+        official=args.official,
+        allow_dirty_git=args.allow_dirty_git,
     )
     return 0
 

@@ -1,5 +1,31 @@
 # Dynamic Discrete Compression
 
+## Official dynamic inference
+
+Training may use AMP, but official dynamic threshold calibration, encoding, and
+reported quality use canonical FP32 inference.  Canonical mode disables AMP and
+TF32 and runs the complete adaptive encode route one image at a time, so an
+outer DataLoader batch size cannot change a TokenPacket on the same software,
+hardware, and checkpoint.  It is slower than fast batched inference; measure
+and report that overhead rather than treating it as free.  Decoder-only display
+may still batch packets.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8  # required for CUDA canonical inference
+python evaluate.py --config configs/pilot/dynamic_cfrvq_r050.yaml \
+  --checkpoint CHECKPOINT --split val --calibrate-threshold \
+  --inference-profile canonical --output-dir OUTPUT/val
+python evaluate.py --config configs/pilot/dynamic_cfrvq_r050.yaml \
+  --checkpoint CHECKPOINT --split test --threshold-file OUTPUT/val/threshold_calibration.json \
+  --inference-profile canonical --official --output-dir OUTPUT/test
+```
+
+`fast` is exploratory only and must write to a directory labelled `fast` or
+`noncanonical`.  Official metrics are calculated from TokenPacket decode, not
+from a direct forward reconstruction.  Canonical reproducibility is not a
+claim of bitwise equality across different PyTorch versions, GPU models, or
+CPU/GPU execution.  See [canonical inference](docs/canonical_inference.md).
+
 本仓库提供本地 ImageFolder 数据加载、固定 VQ-VAE、CA-CFRVQ 训练与预算控制，以及 CA-CFRVQ 的真实离散 Token 编码/独立解码。它不会下载数据；当前没有 GAN、Transformer、预训练感知网络或实验结果。
 
 ## 项目结构

@@ -7,17 +7,23 @@ from collections.abc import Mapping, Sequence
 import csv
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from PIL import Image
 import torch
 
 from compression.bitrate import packet_bitrate
-from compression.format import save_packet
+from compression.format import model_hash_for_adaptive, save_packet
+from compression.provenance import TokenRecord, file_sha256, packet_semantic_hash, token_set_manifest_hash
 from datasets.transforms import build_eval_transform
 from models.adaptive_cfrvq import AdaptiveCFRVQ
+from inference.canonical import canonical_encode_batch
+from inference.profile import canonical_profile, profile_from_config, validate_inference_config
 from train import build_model
 from utils.checkpoint import load_checkpoint, validate_checkpoint_compatibility
 from utils.config import load_config
@@ -38,6 +44,12 @@ _SUMMARY_FIELDS = (
     "core_bits",
     "core_bpp",
     "serialized_bytes",
+    "packet_semantic_hash",
+    "input_tensor_hash",
+    "inference_profile",
+    "threshold_file_hash",
+    "git_commit",
+    "canonical",
 )
 
 
@@ -59,6 +71,9 @@ def encode_input(
     threshold: float = 0.5,
     device: torch.device | str | None = None,
     batch_size: int | None = None,
+    inference_profile: str | None = None,
+    official: bool = False,
+    threshold_file: str | Path | None = None,
     logger: logging.Logger | None = None,
 ) -> EncodeResult:
     """Encode one image or a directory of images into one NPZ packet each.
@@ -67,16 +82,47 @@ def encode_input(
     pipeline.  Output folders must be new or empty so existing token artifacts
     are never silently overwritten.
     """
+    validate_inference_config(config)
     runtime_device = _resolve_device(device)
+    configured_profile = profile_from_config(config)
+    profile_name = configured_profile.name if inference_profile is None else inference_profile
+    if profile_name not in {"canonical", "fast"}:
+        raise ValueError("inference_profile must be 'canonical' or 'fast'")
+    if official and profile_name != "canonical":
+        raise ValueError("--official encoding requires --inference-profile canonical")
     model = _load_adaptive_model(config, checkpoint_path, runtime_device)
+    if threshold_file is not None:
+        from evaluate import _load_threshold_file, _validate_threshold_payload
+
+        payload = _load_threshold_file(threshold_file)
+        threshold = _validate_threshold_payload(
+            payload,
+            expected_model_hash=model_hash_for_adaptive(model),
+            expected_checkpoint_sha256=file_sha256(checkpoint_path),
+            expected_manifest_bundle_hash=None,
+            allow_legacy=bool(
+                isinstance(config.get("inference"), Mapping)
+                and config["inference"].get("allow_legacy_threshold_file", False)
+            ),
+        )
+        if payload.get("schema_version") != 2:
+            active_logger = logger or configure_console_logger("dynamic_discrete_compression.encode")
+            active_logger.warning("LEGACY threshold file accepted: resulting packets are non-official")
+            if official:
+                raise ValueError("official encoding cannot use a legacy threshold file")
     source_images = _collect_images(input_path)
     destination = _prepare_empty_directory(output_dir, "encode output_dir")
+    if profile_name == "fast" and not any(marker in destination.name.lower() for marker in ("fast", "noncanonical")):
+        raise ValueError("fast encoding output_dir must include 'fast' or 'noncanonical'")
     summary_path = destination / "encode_summary.csv"
     image_size = _image_size(config)
     inference_batch_size = _inference_batch_size(config, batch_size)
     transform = build_eval_transform(image_size)
     active_logger = logger or configure_console_logger("dynamic_discrete_compression.encode")
     filenames: set[str] = set()
+    token_records: list[TokenRecord] = []
+    threshold_hash = "" if threshold_file is None else file_sha256(threshold_file)
+    git_commit = _git_commit() or ""
 
     with summary_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=_SUMMARY_FIELDS)
@@ -84,17 +130,22 @@ def encode_input(
         for start in range(0, len(source_images), inference_batch_size):
             sources = source_images[start : start + inference_batch_size]
             images = torch.stack([_load_image_tensor(source, transform) for source in sources]).to(runtime_device)
-            packets = model.encode_to_tokens(images, threshold=threshold)
+            source_ids = [_stable_id(source) for source in sources]
+            if profile_name == "canonical":
+                packets = canonical_encode_batch(model, images, threshold=threshold, sample_ids=source_ids)
+            else:
+                active_logger.warning("FAST/NONCANONICAL encoding selected; artifacts are not official")
+                packets = model.encode_to_tokens(images, threshold=threshold)
             if len(packets) != len(sources):  # Defensive against a malformed codec implementation.
                 raise RuntimeError(
                     "encode_to_tokens returned a packet count that does not match the input batch "
                     f"({len(packets)} packets for {len(sources)} images)"
                 )
-            for source, packet in zip(sources, packets, strict=True):
-                image_id = _stable_id(source)
+            for source, image_id, packet, image in zip(sources, source_ids, packets, images, strict=True):
                 token_name = _unique_name(image_id, ".npz", filenames)
                 token_path = save_packet(destination / token_name, packet)
                 rate = packet_bitrate(packet)
+                token_records.append(TokenRecord(image_id, packet))
                 writer.writerow(
                     {
                         "id": image_id,
@@ -107,8 +158,25 @@ def encode_input(
                         "core_bits": rate.core_bits,
                         "core_bpp": repr(rate.bpp),
                         "serialized_bytes": token_path.stat().st_size,
+                        "packet_semantic_hash": packet_semantic_hash(packet),
+                        "input_tensor_hash": _input_tensor_hash(image),
+                        "inference_profile": profile_name,
+                        "threshold_file_hash": threshold_hash,
+                        "git_commit": git_commit,
+                        "canonical": str(profile_name == "canonical").lower(),
                     }
                 )
+    if not token_records:  # pragma: no cover - input collection is nonempty
+        raise RuntimeError("encoding produced no token packets")
+    _write_encode_manifest(
+        destination / "encode_manifest.json",
+        model_hash=token_records[0].packet.model_hash,
+        checkpoint_sha256=file_sha256(checkpoint_path),
+        threshold_file_hash=threshold_hash or None,
+        inference_profile=profile_name,
+        canonical=profile_name == "canonical",
+        token_records=token_records,
+    )
     active_logger.info(
         "Encoded %d image(s) to %s; summary: %s",
         len(source_images),
@@ -116,6 +184,65 @@ def encode_input(
         summary_path,
     )
     return EncodeResult(destination, summary_path, len(source_images))
+
+
+def _input_tensor_hash(image: torch.Tensor) -> str:
+    """Hash the deterministic float32 transform result, not its source pathname."""
+    value = image.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    digest = hashlib.sha256()
+    digest.update(str(tuple(value.shape)).encode("ascii"))
+    digest.update(value.numpy().tobytes(order="C"))
+    return digest.hexdigest()
+
+
+def _git_commit() -> str | None:
+    """Read source revision only; a missing repository remains representable."""
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip() or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _git_dirty() -> bool:
+    """Report source modifications without leaking local file system paths."""
+    try:
+        return bool(subprocess.check_output(["git", "status", "--porcelain"], text=True, stderr=subprocess.DEVNULL).strip())
+    except (OSError, subprocess.CalledProcessError):
+        return True
+
+
+def _write_encode_manifest(
+    path: Path,
+    *,
+    model_hash: str,
+    checkpoint_sha256: str,
+    threshold_file_hash: str | None,
+    inference_profile: str,
+    canonical: bool,
+    token_records: Sequence[TokenRecord],
+) -> None:
+    """Write packet-set provenance without embedding continuous model features."""
+    payload = {
+        "schema_version": 1,
+        "model_hash": model_hash,
+        "checkpoint_sha256": checkpoint_sha256,
+        "git_commit": _git_commit(),
+        "git_dirty": _git_dirty(),
+        "manifest_hash": None,
+        "threshold_file_hash": threshold_file_hash,
+        "inference_profile": (
+            canonical_profile().__dict__ if canonical else {"name": "fast", "canonical_microbatch_size": None}
+        ),
+        "pytorch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "cudnn": torch.backends.cudnn.version(),
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "CUBLAS_WORKSPACE_CONFIG": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+        "token_set_manifest_hash": token_set_manifest_hash(token_records),
+        "sample_count": len(token_records),
+        "canonical": canonical,
+    }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _load_adaptive_model(
@@ -254,7 +381,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint", required=True, help="Compatible model checkpoint")
     parser.add_argument("--input", required=True, help="One image or a directory of images")
     parser.add_argument("--output", required=True, help="New or empty token output directory")
-    parser.add_argument("--threshold", type=float, default=0.5, help="Hard gate threshold in [0, 1]")
+    parser.add_argument("--threshold", type=float, default=None, help="Hard gate threshold in [0, 1]")
+    parser.add_argument("--threshold-file", help="Optional canonical validation threshold provenance JSON")
+    parser.add_argument("--inference-profile", choices=("canonical", "fast"), help="Canonical is official; fast is exploratory")
+    parser.add_argument("--official", action="store_true", help="Require canonical official token generation")
     parser.add_argument("--device", help="Optional torch device such as cpu or cuda")
     parser.add_argument(
         "--batch-size",
@@ -275,9 +405,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.checkpoint,
         input_path=args.input,
         output_dir=args.output,
-        threshold=args.threshold,
+        threshold=0.5 if args.threshold is None else args.threshold,
         device=args.device,
         batch_size=args.batch_size,
+        inference_profile=args.inference_profile,
+        official=args.official,
+        threshold_file=args.threshold_file,
         logger=logger,
     )
     return 0

@@ -20,4 +20,9 @@ dependencies = [
 test = ["pytest>=7.0"]
 
 [tool.setuptools.packages.find]
-include = ["compression*", "datasets*", "utils*", "models*", "quantizers*", "losses*", "metrics*", "training*"]
+include = ["compression*", "datasets*", "utils*", "models*", "quantizers*", "losses*", "metrics*", "training*", "inference*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "cuda: requires an available CUDA device and canonical cuBLAS workspace",
+]

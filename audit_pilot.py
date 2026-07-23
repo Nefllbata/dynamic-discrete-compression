@@ -437,7 +437,10 @@ def _run_gate_stability(
     for split in ("val", "test"):
         for batch_size in (1, 8, 32):
             loaders = build_dataloaders(_config_with_batch_size(config, batch_size))
-            ids, scores = collect_gate_scores(model, loaders[split], device=device, amp=False)
+            # Formal FP32 stability is deliberately the same canonical B=1
+            # route used by calibration and official packets.  AMP remains a
+            # separate diagnostic below and is never promoted to a token path.
+            ids, scores = collect_gate_scores(model, loaders[split], device=device, amp=False, canonical=True)
             score_runs[f"{split}_bs{batch_size}"] = {"ids": ids, "scores": scores}
     fp32_comparisons: dict[str, Any] = {}
     for split in ("val", "test"):
