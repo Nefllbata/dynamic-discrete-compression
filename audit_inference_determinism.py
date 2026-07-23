@@ -77,37 +77,180 @@ def run_determinism_ablation(
     per_image: list[dict[str, Any]] = []
     for mode in _MODES:
         timings[mode] = {}
-        # Retain only the B=1 reference and one candidate at a time.  Keeping
-        # every latent from all four modes simultaneously is unnecessary for a
-        # comparison and can turn a read-only audit into a multi-gigabyte host
-        # allocation on a 400-image pilot.
-        reference_entries, reference_elapsed = _collect_mode(
-            model, config, split=split, batch_size=1, mode=mode,
-            threshold=threshold, device=runtime_device,
-        )
-        timings[mode][1] = reference_elapsed
-        reference = _by_id(reference_entries)
         summary["modes"][mode] = {}
-        comparison, rows = _compare_stages(reference, reference, mode=mode, batch_size=1)
-        summary["modes"][mode]["1"] = comparison
-        per_image.extend(rows)
-        for batch_size in (size for size in batch_sizes if int(size) != 1):
-            candidate_entries, elapsed = _collect_mode(
-                model, config, split=split, batch_size=int(batch_size), mode=mode,
+        for batch_size in batch_sizes:
+            comparison, rows, elapsed = _stream_compare_mode(
+                model, config, split=split, mode=mode, batch_size=int(batch_size),
                 threshold=threshold, device=runtime_device,
             )
             timings[mode][int(batch_size)] = elapsed
-            comparison, rows = _compare_stages(reference, _by_id(candidate_entries), mode=mode, batch_size=int(batch_size))
             summary["modes"][mode][str(batch_size)] = comparison
             per_image.extend(rows)
-            del candidate_entries
-        del reference_entries, reference
     if _state_snapshot(model) != before:
         raise RuntimeError("determinism audit changed model parameters or buffers")
     _write_json(destination / "determinism_ablation.json", summary)
     _write_csv(destination / "determinism_per_image.csv", per_image)
     (destination / "determinism_summary.md").write_text(_summary_markdown(summary), encoding="utf-8")
     return summary
+
+
+def _stream_compare_mode(
+    model: AdaptiveCFRVQ,
+    config: Mapping[str, Any],
+    *,
+    split: str,
+    mode: str,
+    batch_size: int,
+    threshold: float,
+    device: torch.device,
+) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
+    """Compare one outer batch size against a just-in-time B=1 reference.
+
+    The audit previously retained every latent for 400 images before comparing
+    them.  This intentionally recomputes a small B=1 reference for each
+    candidate image, trading audit time for bounded memory and preserving the
+    exact numerical paths being compared.
+    """
+    loader = build_dataloaders(_copy_config_with_batch_size(config, batch_size))[split]
+    aggregate = _ComparisonAccumulator()
+    rows: list[dict[str, Any]] = []
+    started = time.perf_counter()
+    with _mode_context(model, device, mode):
+        for batch in loader:
+            images, sample_ids = _batch_images_ids(batch, device)
+            candidates = _stage_entries_for_mode(model, images, sample_ids, threshold, mode)
+            for index, candidate in enumerate(candidates):
+                reference = _stage_entries_for_mode(
+                    model,
+                    images[index : index + 1].contiguous(),
+                    [sample_ids[index]],
+                    threshold,
+                    mode,
+                )[0]
+                aggregate.update(reference, candidate)
+                rows.append(
+                    {
+                        "mode": mode,
+                        "batch_size": batch_size,
+                        "id": candidate.sample_id,
+                        "packet_semantic_hash_match": reference.packet_hash == candidate.packet_hash,
+                        "token_difference": candidate.token_count - reference.token_count,
+                        "hard_mask_exact": bool(torch.equal(reference.stages["hard_mask"], candidate.stages["hard_mask"])),
+                    }
+                )
+                del reference
+            del candidates
+    return aggregate.finalize(), rows, time.perf_counter() - started
+
+
+@dataclass
+class _ComparisonAccumulator:
+    """Constant-memory summaries for one reference/candidate stage stream."""
+
+    float_max: dict[str, float] = None  # type: ignore[assignment]
+    float_sum: dict[str, float] = None  # type: ignore[assignment]
+    float_count: dict[str, int] = None  # type: ignore[assignment]
+    float_equal: dict[str, int] = None  # type: ignore[assignment]
+    discrete_equal_samples: dict[str, int] = None  # type: ignore[assignment]
+    discrete_flips: dict[str, int] = None  # type: ignore[assignment]
+    discrete_count: dict[str, int] = None  # type: ignore[assignment]
+    sample_count: int = 0
+    packet_matches: int = 0
+    max_token_delta: int = 0
+    packet_pairs: list[tuple[str, str]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        self.float_max = {stage: 0.0 for stage in _FLOAT_STAGES}
+        self.float_sum = {stage: 0.0 for stage in _FLOAT_STAGES}
+        self.float_count = {stage: 0 for stage in _FLOAT_STAGES}
+        self.float_equal = {stage: 0 for stage in _FLOAT_STAGES}
+        stages = (*_DISCRETE_STAGES, "hard_mask")
+        self.discrete_equal_samples = {stage: 0 for stage in stages}
+        self.discrete_flips = {stage: 0 for stage in stages}
+        self.discrete_count = {stage: 0 for stage in stages}
+        self.packet_pairs = []
+
+    def update(self, reference: _SampleStages, candidate: _SampleStages) -> None:
+        if reference.sample_id != candidate.sample_id:
+            raise ValueError("streamed determinism records lost sample ID alignment")
+        self.sample_count += 1
+        self.packet_matches += int(reference.packet_hash == candidate.packet_hash)
+        self.max_token_delta = max(self.max_token_delta, abs(candidate.token_count - reference.token_count))
+        self.packet_pairs.append((candidate.sample_id, candidate.packet_hash))
+        for stage in _FLOAT_STAGES:
+            delta = (reference.stages[stage] - candidate.stages[stage]).abs()
+            self.float_max[stage] = max(self.float_max[stage], float(delta.max().item()))
+            self.float_sum[stage] += float(delta.sum().item())
+            self.float_count[stage] += int(delta.numel())
+            self.float_equal[stage] += int(torch.eq(reference.stages[stage], candidate.stages[stage]).sum().item())
+        for stage in (*_DISCRETE_STAGES, "hard_mask"):
+            equal = torch.eq(reference.stages[stage], candidate.stages[stage])
+            self.discrete_equal_samples[stage] += int(bool(equal.all()))
+            self.discrete_flips[stage] += int((~equal).sum().item())
+            self.discrete_count[stage] += int(equal.numel())
+
+    def finalize(self) -> dict[str, Any]:
+        if self.sample_count == 0:
+            raise ValueError("determinism stream was empty")
+        return {
+            "float_stages": {
+                stage: {
+                    "max_abs_difference": self.float_max[stage],
+                    "mean_abs_difference": self.float_sum[stage] / self.float_count[stage],
+                    "exact_equal_fraction": self.float_equal[stage] / self.float_count[stage],
+                }
+                for stage in _FLOAT_STAGES
+            },
+            "discrete_stages": {
+                stage: {
+                    "exact_sample_match_rate": self.discrete_equal_samples[stage] / self.sample_count,
+                    "element_flip_fraction": self.discrete_flips[stage] / self.discrete_count[stage],
+                }
+                for stage in (*_DISCRETE_STAGES, "hard_mask")
+            },
+            "packet_semantic_hash_match_rate": self.packet_matches / self.sample_count,
+            "max_per_image_token_difference": self.max_token_delta,
+            "token_set_manifest_hash": _hash_packet_hash_pairs(self.packet_pairs),
+        }
+
+
+def _stage_entries_for_mode(
+    model: AdaptiveCFRVQ,
+    images: torch.Tensor,
+    sample_ids: Sequence[str],
+    threshold: float,
+    mode: str,
+) -> list[_SampleStages]:
+    if mode == "canonical_microbatch1":
+        packets = canonical_encode_batch(model, images, threshold, sample_ids)
+        return [
+            _SampleStages(
+                sample_id=sample_ids[index],
+                stages=canonical_stage_tensors(model, images[index : index + 1]),
+                packet_hash=packet_semantic_hash(packet),
+                token_count=64 + int(packet.fine_indices.size),
+            )
+            for index, packet in enumerate(packets)
+        ]
+    return _batch_stages(model, images, sample_ids, threshold)
+
+
+class _mode_context:
+    """Select one audit backend while retaining a single structured exit path."""
+    def __init__(self, model: AdaptiveCFRVQ, device: torch.device, mode: str) -> None:
+        self.model, self.device, self.mode = model, device, mode
+        self.inner: Any = None
+
+    def __enter__(self) -> None:
+        if self.mode in {"deterministic_backend", "canonical_microbatch1"}:
+            self.inner = canonical_inference_context(self.model, self.device)
+        else:
+            self.inner = _ordinary_backend_context(self.mode)
+        self.inner.__enter__()
+
+    def __exit__(self, *args: object) -> None:
+        assert self.inner is not None
+        self.inner.__exit__(*args)
 
 
 def compare_fresh_canonical_runs(
@@ -304,6 +447,15 @@ def _packet_hash_set_hash(entries: Mapping[str, _SampleStages]) -> str:
     for sample_id in sorted(entries):
         digest.update(sample_id.encode("utf-8"))
         digest.update(entries[sample_id].packet_hash.encode("ascii"))
+    return digest.hexdigest()
+
+
+def _hash_packet_hash_pairs(entries: Sequence[tuple[str, str]]) -> str:
+    """Hash one stream's ID/semantic-hash pairs without retaining packets."""
+    digest = hashlib.sha256()
+    for sample_id, packet_hash in sorted(entries):
+        digest.update(sample_id.encode("utf-8"))
+        digest.update(packet_hash.encode("ascii"))
     return digest.hexdigest()
 
 
