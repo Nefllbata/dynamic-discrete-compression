@@ -44,6 +44,8 @@ loss:
   ssim_weight: 0.2
 metrics:
   dead_code_usage_threshold: 0.00001
+evaluation:
+  max_reconstructions: 8
 model:
   name: adaptive_cfrvq
   embedding_dim: 128
