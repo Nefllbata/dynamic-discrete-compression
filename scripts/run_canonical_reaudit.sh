@@ -49,10 +49,17 @@ if [[ "${DRY_RUN}" == "1" ]]; then
 else
   THRESHOLD="$("${PYTHON}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["threshold"])' "${OUTPUT_ROOT}/canonical_run_a/val/threshold_calibration.json")"
 fi
+MODE_DIRS=()
+for MODE in current_fast_fp32 no_tf32 deterministic_backend canonical_microbatch1; do
+  MODE_DIR="${OUTPUT_ROOT}/determinism_modes/${MODE}"
+  MODE_DIRS+=("${MODE_DIR}")
+  run_command "${PYTHON}" "${REPO_ROOT}/audit_inference_determinism.py" \
+    --config "${CONFIG}" --checkpoint "${CHECKPOINT}" --split test \
+    --threshold "${THRESHOLD}" --modes "${MODE}" \
+    --device "${DEVICE}" --output-dir "${MODE_DIR}" "${OVERRIDES[@]}"
+done
 run_command "${PYTHON}" "${REPO_ROOT}/audit_inference_determinism.py" \
-  --config "${CONFIG}" --checkpoint "${CHECKPOINT}" --split test \
-  --threshold "${THRESHOLD}" \
-  --device "${DEVICE}" --output-dir "${OUTPUT_ROOT}/determinism" "${OVERRIDES[@]}"
+  --combine-dirs "${MODE_DIRS[@]}" --output-dir "${OUTPUT_ROOT}/determinism"
 
 run_command "${PYTHON}" "${REPO_ROOT}/audit_inference_determinism.py" \
   --compare-runs "${OUTPUT_ROOT}/canonical_run_a" "${OUTPUT_ROOT}/canonical_run_b" \

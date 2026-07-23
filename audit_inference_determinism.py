@@ -54,6 +54,7 @@ def run_determinism_ablation(
     device: str | torch.device = "cpu",
     threshold: float,
     batch_sizes: Sequence[int] = (1, 8, 32),
+    modes: Sequence[str] = _MODES,
 ) -> dict[str, Any]:
     """Compare all required numerical modes without changing model state."""
     if split not in {"val", "test"}:
@@ -75,7 +76,9 @@ def run_determinism_ablation(
     timings: dict[str, dict[int, float]] = {}
     summary: dict[str, Any] = {"split": split, "threshold": threshold, "modes": {}, "timing_seconds": timings}
     per_image: list[dict[str, Any]] = []
-    for mode in _MODES:
+    if not modes or any(mode not in _MODES for mode in modes):
+        raise ValueError(f"modes must be a nonempty subset of {', '.join(_MODES)}")
+    for mode in modes:
         timings[mode] = {}
         summary["modes"][mode] = {}
         for batch_size in batch_sizes:
@@ -92,6 +95,39 @@ def run_determinism_ablation(
     _write_csv(destination / "determinism_per_image.csv", per_image)
     (destination / "determinism_summary.md").write_text(_summary_markdown(summary), encoding="utf-8")
     return summary
+
+
+def combine_determinism_ablations(
+    input_dirs: Sequence[str | Path],
+    *,
+    output_dir: str | Path,
+) -> dict[str, Any]:
+    """Merge independently completed audit modes without recomputing tensors."""
+    if not input_dirs:
+        raise ValueError("input_dirs must be nonempty")
+    destination = _prepare_output(output_dir)
+    merged: dict[str, Any] = {"modes": {}, "timing_seconds": {}}
+    rows: list[dict[str, str]] = []
+    for directory in input_dirs:
+        source = Path(directory).resolve()
+        payload = _load_json(source / "determinism_ablation.json")
+        modes = payload.get("modes")
+        timings = payload.get("timing_seconds")
+        if not isinstance(modes, Mapping) or not isinstance(timings, Mapping):
+            raise ValueError(f"invalid determinism input '{source}'")
+        overlap = set(merged["modes"]).intersection(modes)
+        if overlap:
+            raise ValueError(f"duplicate determinism mode(s): {', '.join(sorted(overlap))}")
+        merged["modes"].update(modes)
+        merged["timing_seconds"].update(timings)
+        with (source / "determinism_per_image.csv").open("r", encoding="utf-8", newline="") as handle:
+            rows.extend(csv.DictReader(handle))
+        merged["split"] = payload.get("split")
+        merged["threshold"] = payload.get("threshold")
+    _write_json(destination / "determinism_ablation.json", merged)
+    _write_csv(destination / "determinism_per_image.csv", rows)
+    (destination / "determinism_summary.md").write_text(_summary_markdown(merged), encoding="utf-8")
+    return merged
 
 
 def _stream_compare_mode(
@@ -567,6 +603,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--threshold", type=float)
     parser.add_argument("--compare-runs", nargs=2, metavar=("RUN_A", "RUN_B"))
+    parser.add_argument("--combine-dirs", nargs="+", metavar="AUDIT_DIR")
+    parser.add_argument("--modes", nargs="+", choices=_MODES, default=list(_MODES))
     parser.add_argument("overrides", nargs="*", metavar="KEY=VALUE")
     return parser.parse_args(argv)
 
@@ -576,10 +614,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.compare_runs is not None:
         compare_fresh_canonical_runs(args.compare_runs[0], args.compare_runs[1], output_path=args.output_dir)
         return 0
+    if args.combine_dirs is not None:
+        combine_determinism_ablations(args.combine_dirs, output_dir=args.output_dir)
+        return 0
     if not args.config or not args.checkpoint or args.threshold is None:
         raise ValueError("ablation requires --config, --checkpoint, and --threshold")
     config = load_config(args.config, overrides=args.overrides)
-    run_determinism_ablation(config, args.checkpoint, split=args.split, output_dir=args.output_dir, device=args.device, threshold=args.threshold)
+    run_determinism_ablation(config, args.checkpoint, split=args.split, output_dir=args.output_dir, device=args.device, threshold=args.threshold, modes=args.modes)
     return 0
 
 
