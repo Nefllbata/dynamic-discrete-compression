@@ -72,36 +72,38 @@ def run_determinism_ablation(
     model.eval()
     before = _state_snapshot(model)
 
-    results: dict[str, dict[int, list[_SampleStages]]] = {}
     timings: dict[str, dict[int, float]] = {}
-    for mode in _MODES:
-        results[mode] = {}
-        timings[mode] = {}
-        for batch_size in batch_sizes:
-            entries, elapsed = _collect_mode(
-                model,
-                config,
-                split=split,
-                batch_size=int(batch_size),
-                mode=mode,
-                threshold=threshold,
-                device=runtime_device,
-            )
-            results[mode][int(batch_size)] = entries
-            timings[mode][int(batch_size)] = elapsed
-    if _state_snapshot(model) != before:
-        raise RuntimeError("determinism audit changed model parameters or buffers")
-
     summary: dict[str, Any] = {"split": split, "threshold": threshold, "modes": {}, "timing_seconds": timings}
     per_image: list[dict[str, Any]] = []
-    for mode, by_batch in results.items():
-        reference = _by_id(by_batch[1])
+    for mode in _MODES:
+        timings[mode] = {}
+        # Retain only the B=1 reference and one candidate at a time.  Keeping
+        # every latent from all four modes simultaneously is unnecessary for a
+        # comparison and can turn a read-only audit into a multi-gigabyte host
+        # allocation on a 400-image pilot.
+        reference_entries, reference_elapsed = _collect_mode(
+            model, config, split=split, batch_size=1, mode=mode,
+            threshold=threshold, device=runtime_device,
+        )
+        timings[mode][1] = reference_elapsed
+        reference = _by_id(reference_entries)
         summary["modes"][mode] = {}
-        for batch_size, candidate_entries in by_batch.items():
-            candidate = _by_id(candidate_entries)
-            comparison, rows = _compare_stages(reference, candidate, mode=mode, batch_size=batch_size)
+        comparison, rows = _compare_stages(reference, reference, mode=mode, batch_size=1)
+        summary["modes"][mode]["1"] = comparison
+        per_image.extend(rows)
+        for batch_size in (size for size in batch_sizes if int(size) != 1):
+            candidate_entries, elapsed = _collect_mode(
+                model, config, split=split, batch_size=int(batch_size), mode=mode,
+                threshold=threshold, device=runtime_device,
+            )
+            timings[mode][int(batch_size)] = elapsed
+            comparison, rows = _compare_stages(reference, _by_id(candidate_entries), mode=mode, batch_size=int(batch_size))
             summary["modes"][mode][str(batch_size)] = comparison
             per_image.extend(rows)
+            del candidate_entries
+        del reference_entries, reference
+    if _state_snapshot(model) != before:
+        raise RuntimeError("determinism audit changed model parameters or buffers")
     _write_json(destination / "determinism_ablation.json", summary)
     _write_csv(destination / "determinism_per_image.csv", per_image)
     (destination / "determinism_summary.md").write_text(_summary_markdown(summary), encoding="utf-8")
