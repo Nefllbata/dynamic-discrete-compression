@@ -286,7 +286,7 @@ class _mode_context:
 
     def __enter__(self) -> None:
         if self.mode in {"deterministic_backend", "canonical_microbatch1"}:
-            self.inner = canonical_inference_context(self.model, self.device)
+            self.inner = canonical_inference_context(self.model, next(self.model.parameters()).device)
         else:
             self.inner = _ordinary_backend_context(self.mode)
         self.inner.__enter__()

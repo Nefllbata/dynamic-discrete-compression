@@ -102,3 +102,14 @@ def test_canonical_requires_cublas_workspace_on_cuda(monkeypatch: pytest.MonkeyP
         require_canonical_cuda_environment(torch.device("cuda"))
     monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", CANONICAL_CUBLAS_WORKSPACE_CONFIG)
     require_canonical_cuda_environment(torch.device("cuda"))
+
+
+@pytest.mark.cuda
+def test_canonical_accepts_unindexed_cuda_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user-facing ``cuda`` device aliases the parameter's ``cuda:0`` device."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", CANONICAL_CUBLAS_WORKSPACE_CONFIG)
+    model = nn.Conv2d(3, 3, 1).cuda()
+    with canonical_inference_context(model, torch.device("cuda")):
+        pass

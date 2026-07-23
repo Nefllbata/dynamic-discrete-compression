@@ -152,11 +152,19 @@ def canonical_inference_context(model: nn.Module, device: torch.device) -> Itera
 def _validate_canonical_model(model: nn.Module, device: torch.device) -> None:
     if hasattr(model, "_orig_mod"):
         raise ValueError("canonical inference does not allow torch.compile wrapped models")
+    expected_device = _normalise_cuda_device(device)
     for name, value in list(model.named_parameters()) + list(model.named_buffers()):
         if value.is_floating_point() and value.dtype != torch.float32:
             raise ValueError(f"canonical inference requires float32 model state; '{name}' is {value.dtype}")
-        if value.device != device:
-            raise ValueError(f"canonical inference model state '{name}' is on {value.device}, expected {device}")
+        if value.device != expected_device:
+            raise ValueError(f"canonical inference model state '{name}' is on {value.device}, expected {expected_device}")
+
+
+def _normalise_cuda_device(device: torch.device) -> torch.device:
+    """Resolve user-facing ``cuda`` to the concrete active CUDA index."""
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
 
 
 @dataclass(frozen=True)
