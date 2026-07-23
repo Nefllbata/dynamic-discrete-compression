@@ -62,8 +62,9 @@ class AdaptiveCFRVQ(nn.Module):
         ema_decay: float = 0.99,
         commitment_beta: float = 0.25,
         dead_code_threshold: float = 1.0,
-        gate_initial_rate: float = 1.0,
+        gate_initial_rate: float = 0.5,
         gate_temperature: float = 1.0,
+        gate_output_weight_std: float = 1e-3,
         reset_dead_codes: bool = False,
     ) -> None:
         """Initialize independent coarse/fine EMA codebooks and a 8-by-8 gate."""
@@ -112,6 +113,7 @@ class AdaptiveCFRVQ(nn.Module):
         self.gate: GroupGate = GroupGate(
             initial_rate=gate_initial_rate,
             temperature=gate_temperature,
+            output_weight_std=gate_output_weight_std,
         )
         self.decoder: Decoder = Decoder(embedding_dim=embedding_dim)
 
@@ -137,7 +139,10 @@ class AdaptiveCFRVQ(nn.Module):
         z_c = self.coarse_head(z_f)
         coarse = self.coarse_quantizer(z_c)
         base = self.coarse_upsampler(coarse.quantized)
-        residual = z_f - base
+        # The residual has the same forward value as ``z_f - base`` while its
+        # fine-VQ straight-through path no longer subtracts the direct base
+        # gradient from ``z_q = base + fine`` in full mode.
+        residual = z_f - base.detach()
 
         gate_features = torch.cat(
             (
@@ -203,7 +208,7 @@ class AdaptiveCFRVQ(nn.Module):
                 z_c = self.coarse_head(z_f)
                 coarse = self.coarse_quantizer(z_c)
                 base = self.coarse_upsampler(coarse.quantized)
-                residual = z_f - base
+                residual = z_f - base.detach()
                 gate_features = torch.cat(
                     (
                         functional.avg_pool2d(z_f, kernel_size=2, stride=2),
@@ -241,7 +246,8 @@ class AdaptiveCFRVQ(nn.Module):
         expected_hash = model_hash_for_adaptive(self)
         device = self.coarse_quantizer.embedding.weight.device
         dtype = self.coarse_quantizer.embedding.weight.dtype
-        latent_batches: list[torch.Tensor] = []
+        coarse_batches: list[torch.LongTensor] = []
+        validated_packets: list[tuple[TokenPacket, np.ndarray]] = []
         with torch.no_grad():
             for packet in packets:
                 validate_packet(packet, expected_model_hash=expected_hash)
@@ -258,13 +264,22 @@ class AdaptiveCFRVQ(nn.Module):
                     device=device,
                     dtype=torch.long,
                 ).unsqueeze(0)
-                base = self.coarse_upsampler(self.coarse_quantizer.lookup(coarse_indices))
-                fine_residual = torch.zeros(
-                    (1, self.embedding_dim, *_FINE_GRID_SIZE),
-                    device=device,
-                    dtype=dtype,
-                )
                 group_mask = unpack_fine_mask(packet.fine_mask_packed)
+                coarse_batches.append(coarse_indices)
+                validated_packets.append((packet, group_mask))
+
+            # Preserve the direct forward path's batch geometry.  Calling the
+            # convolutional upsampler once per packet can otherwise produce
+            # slightly different CUDA floating-point values than a direct
+            # batched reconstruction, despite identical discrete indices.
+            coarse_batch = torch.cat(coarse_batches, dim=0)
+            base = self.coarse_upsampler(self.coarse_quantizer.lookup(coarse_batch))
+            fine_residual = torch.zeros(
+                (len(validated_packets), self.embedding_dim, *_FINE_GRID_SIZE),
+                device=device,
+                dtype=dtype,
+            )
+            for batch_index, (packet, group_mask) in enumerate(validated_packets):
                 cursor = 0
                 for group_y in range(_COARSE_GRID_SIZE[0]):
                     for group_x in range(_COARSE_GRID_SIZE[1]):
@@ -278,12 +293,11 @@ class AdaptiveCFRVQ(nn.Module):
                         fine_codes = self.fine_quantizer.lookup(fine_ids)
                         fine_y = group_y * _FINE_TOKENS_PER_GROUP // 2
                         fine_x = group_x * _FINE_TOKENS_PER_GROUP // 2
-                        fine_residual[:, :, fine_y : fine_y + 2, fine_x : fine_x + 2] = fine_codes
+                        fine_residual[batch_index : batch_index + 1, :, fine_y : fine_y + 2, fine_x : fine_x + 2] = fine_codes
                         cursor += _FINE_TOKENS_PER_GROUP
                 if cursor != packet.fine_indices.size:  # Defensive after format validation.
                     raise TokenFormatError("fine_indices cursor did not consume the packet payload")
-                latent_batches.append(base + fine_residual)
-            return self.decoder(torch.cat(latent_batches, dim=0))
+            return self.decoder(base + fine_residual)
 
     def _resolve_groups(
         self,

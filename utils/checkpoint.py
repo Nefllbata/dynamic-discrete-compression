@@ -195,6 +195,7 @@ def save_checkpoint(
     best_metric: float,
     dataloader_state: Mapping[str, Any] | None = None,
     phase_state: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> Path:
     """Atomically save all state required to resume fixed-VQ training.
 
@@ -215,6 +216,8 @@ def save_checkpoint(
         phase_state: Optional validated adaptive phase snapshot. Its five values
             are saved as direct additive top-level checkpoint fields so schedule
             resume checks can inspect them without changing the historic schema.
+        metadata: Optional additive trainer metadata, such as gate-reset and
+            dynamic checkpoint-selection state.
 
     Returns:
         The normalized destination path.
@@ -232,6 +235,8 @@ def save_checkpoint(
         raise ValueError("config must be a mapping")
     if dataloader_state is not None and not isinstance(dataloader_state, Mapping):
         raise ValueError("dataloader_state must be a mapping or None")
+    if metadata is not None and not isinstance(metadata, Mapping):
+        raise ValueError("metadata must be a mapping or None")
     copied_phase_state = _validate_phase_state(phase_state, "phase_state")
 
     try:
@@ -247,6 +252,7 @@ def save_checkpoint(
             if copied_phase_state is None
             else deepcopy(copied_phase_state)
         )
+        copied_metadata = None if metadata is None else deepcopy(dict(metadata))
     except Exception as error:  # pragma: no cover - defensive for exotic mappings
         raise ValueError(
             "config, rng_state, and dataloader_state must be deep-copyable"
@@ -267,6 +273,8 @@ def save_checkpoint(
         payload["dataloader"] = copied_dataloader_state
     if copied_phase_state is not None:
         payload.update(copied_phase_state)
+    if copied_metadata is not None:
+        payload["metadata"] = copied_metadata
 
     try:
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -521,8 +529,15 @@ def _validate_phase_state(
         raise ValueError(f"{source} has unexpected field(s): {', '.join(unexpected)}")
 
     phase_name = phase_state["phase_name"]
-    if not isinstance(phase_name, str) or phase_name not in {"coarse", "full", "dynamic"}:
-        raise ValueError(f"{source}.phase_name must be coarse, full, or dynamic")
+    if not isinstance(phase_name, str) or phase_name not in {
+        "coarse",
+        "full",
+        "dynamic",
+        "static",
+    }:
+        raise ValueError(
+            f"{source}.phase_name must be coarse, full, dynamic, or static"
+        )
     epoch_in_phase = phase_state["epoch_in_phase"]
     _validate_nonnegative_int(epoch_in_phase, f"{source}.epoch_in_phase")
     target_rate = phase_state["target_rate_current"]
@@ -575,6 +590,8 @@ def _validate_checkpoint_mapping(checkpoint: Mapping[str, Any], source: str) -> 
         raise ValueError(f"{source} field 'config' must be a mapping")
     if not isinstance(checkpoint["rng_state"], Mapping):
         raise ValueError(f"{source} field 'rng_state' must be a mapping")
+    if "metadata" in checkpoint and not isinstance(checkpoint["metadata"], Mapping):
+        raise ValueError(f"{source} field 'metadata' must be a mapping")
     _validate_nonnegative_int(checkpoint["epoch"], "checkpoint.epoch")
     _validate_nonnegative_int(checkpoint["global_step"], "checkpoint.global_step")
     _validate_metric(checkpoint["best_metric"])

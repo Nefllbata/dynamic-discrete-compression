@@ -199,7 +199,7 @@ Token 编码仅适用于 `model.name: adaptive_cfrvq` 的兼容 checkpoint。它
 ```bash
 python encode.py \
   --config configs/dynamic_cfrvq_r050.yaml \
-  --checkpoint outputs/dynamic_cfrvq_r050/checkpoints/best.pt \
+  --checkpoint outputs/dynamic_cfrvq_r050/checkpoints/best_budget.pt \
   --input /path/to/image-or-directory \
   --output outputs/dynamic_cfrvq_r050/tokens \
   --threshold 0.5
@@ -226,7 +226,7 @@ python encode.py \
 ```bash
 python decode.py \
   --config configs/dynamic_cfrvq_r050.yaml \
-  --checkpoint outputs/dynamic_cfrvq_r050/checkpoints/best.pt \
+  --checkpoint outputs/dynamic_cfrvq_r050/checkpoints/best_budget.pt \
   --tokens outputs/dynamic_cfrvq_r050/tokens \
   --output outputs/dynamic_cfrvq_r050/decoded
 ```
@@ -379,6 +379,30 @@ OUTPUT_ROOT/
     └── comparisons/<comparison>/comparison.csv
 ```
 
+## 真实数据 pilot
+
+`configs/pilot/` 提供不改变模型结构的小规模决策性 pilot：稳定选择字典序前 20 个类别，每类最多 100/20/20 个 train/val/test 图片，固定 seed 42。`data.class_limit=20` 是 manifest 生成器的显式限制，不是类别数不符时仅打印 warning 的 `data.num_classes` 声明。
+
+必须显式提供本地路径；脚本在 `DATA_ROOT` 未设置、不存在或不是目录时立即以非零状态停止，绝不会使用随机图片、下载数据或启动正式实验：
+
+```bash
+DATA_ROOT=/path/to/local-images \
+MANIFEST_DIR=/path/to/manifests \
+OUTPUT_ROOT=/path/to/outputs \
+DEVICE=cuda \
+bash scripts/run_pilot.sh
+```
+
+默认按 GPU 显存选择 batch size 16 或 32；可通过 `PILOT_BATCH_SIZE=16|32` 固定。该运行器依次执行 fixed 8 epoch、shared coarse/full 3/5 epoch、dynamic r050 8 epoch（ramp 2）和 static-192 5 epoch，随后做端点评估、验证集阈值校准、动态测试、全量 test Token 编码/独立解码及 saved-token 评估。所有工件保存于 `OUTPUT_ROOT/pilot`；manifest 仍在 `MANIFEST_DIR/pilot`，并被记录在 `pilot_run.json`。
+
+完成后独立检查器不训练、不重校准阈值，也不会放宽任何阈值：
+
+```bash
+python scripts/inspect_pilot.py --root "$OUTPUT_ROOT/pilot" --device "$DEVICE"
+```
+
+它写入 `pilot_health.json`、`pilot_summary.csv`、`pilot_failure_reasons.txt` 和 Token/gate/层级质量/训练健康四张图。`fail` 仅表示该 pilot 不应自动升级到正式实验；它不会修改架构或伪造结果。
+
 端到端小型检查不需要真实 ImageNet。它创建临时三类 RGB 图片、生成 manifest，随后依次运行 pytest、fixed 两个 batch、adaptive coarse/full/dynamic 各两个 batch、Token round-trip、小型评估和分析/可视化；临时文件会被保留以便检查：
 
 ```bash
@@ -393,6 +417,22 @@ python -m pytest tests/test_codec_roundtrip.py tests/test_decode_without_encoder
 python -m pytest tests/test_configs.py tests/test_experiment_dry_run.py -q
 python -m pytest -q
 ```
+
+## 提交前审计
+
+以下命令记录环境、实际执行完整 preflight，并检查提交内容。审计 JSON 与原始
+日志会写到 `audit/`，但已被 Git 忽略；它们是本机证据而不是实验结果。
+
+```bash
+python scripts/capture_environment.py
+python scripts/preflight_audit.py
+python scripts/check_submission.py --root . --strict
+```
+
+`check_submission.py` 将“代码/打包阻断项”和“尚无正式实验结果”分开报告。当前
+`experiments/manifest.yaml` 中的条目均为 `not_run`，因此会得到
+`submission_ready: false` 的 readiness notice；这不等同于测试失败，也不能据此
+声称有任何图像质量或码率结果。
 
 ## 当前边界
 

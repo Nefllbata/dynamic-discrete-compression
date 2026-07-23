@@ -131,8 +131,9 @@ def test_dynamic_rate_presets_configure_three_phase_adaptive_training(
         "min_learning_rate": 0.0,
         "gradient_clip_norm": 1.0,
         "accumulate_steps": 1,
-        "log_interval": 10,
-        "max_reconstructions": 8,
+            "log_interval": 10,
+            "max_reconstructions": 8,
+            "reinitialize_gate_on_init": True,
         "phases": {
             "coarse_epochs": 0,
             "full_epochs": 0,
@@ -142,7 +143,8 @@ def test_dynamic_rate_presets_configure_three_phase_adaptive_training(
     }
     assert config["model"]["name"] == "adaptive_cfrvq"
     assert config["model"]["gate"] == {
-        "initial_rate": 1.0,
+        "initial_rate": 0.5,
+        "output_weight_std": 0.02,
         "temperature": 1.0,
         "threshold": 0.5,
         "mode": "dynamic",

@@ -31,6 +31,7 @@ train:
   accumulate_steps: 1
   log_interval: 10
   max_reconstructions: 8
+  reinitialize_gate_on_init: true
   phases:
     coarse_epochs: 0
     full_epochs: 0
@@ -58,7 +59,8 @@ model:
   commitment_beta: 0.25
   dead_code_threshold: 1.0
   gate:
-    initial_rate: 1.0
+    initial_rate: 0.5
+    output_weight_std: 0.02
     temperature: 1.0
     threshold: 0.5
     mode: dynamic
@@ -69,3 +71,7 @@ budget:
   lambda_budget_final: 10.0
   lambda_hard: 0.01
   lambda_tv: 0.0
+
+checkpoint:
+  max_soft_rate_error: 0.03
+  dynamic_selection_metric: reconstruction_loss

@@ -214,19 +214,23 @@ def calibrate_gate_probabilities(
     probabilities: torch.Tensor,
     *,
     target_rate: float,
-    candidate_thresholds: Sequence[float],
+    candidate_thresholds: Sequence[float] | None = None,
 ) -> ThresholdCalibration:
-    """Select the candidate threshold whose hard rate is closest to target.
+    """Select a hard threshold whose empirical rate is closest to target.
 
     This pure function has no model, optimizer, or dataset side effects.  It is
     deliberately used after collecting validation probabilities in the unified
     evaluator, so threshold selection cannot optimize reconstruction quality or
-    inspect test examples.
+    inspect test examples.  Supplying candidates preserves an explicit grid;
+    the default instead considers all empirical decision boundaries, avoiding
+    a coarse probability grid when valid gates cluster tightly around 0.5.
     """
     _validate_probability_tensor(probabilities, "probabilities")
     target = _validate_probability_value(target_rate, "target_rate")
-    thresholds = _validate_thresholds(candidate_thresholds)
     flattened = probabilities.detach().reshape(-1).to(dtype=torch.float64)
+    if candidate_thresholds is None:
+        return _calibrate_empirical_threshold(flattened, target)
+    thresholds = _validate_thresholds(candidate_thresholds)
     candidates: list[tuple[float, float]] = []
     for threshold in thresholds:
         hard_rate = float((flattened >= threshold).to(dtype=torch.float64).mean().item())
@@ -234,6 +238,38 @@ def calibrate_gate_probabilities(
     threshold, hard_rate = min(
         candidates,
         key=lambda candidate: (abs(candidate[1] - target), candidate[0]),
+    )
+    return ThresholdCalibration(
+        threshold=threshold,
+        hard_rate=hard_rate,
+        average_tokens=64.0 + 4.0 * 64.0 * hard_rate,
+    )
+
+
+def _calibrate_empirical_threshold(
+    probabilities: torch.Tensor,
+    target_rate: float,
+) -> ThresholdCalibration:
+    """Search exact empirical decision boundaries in one sorted validation vector."""
+    values, counts = torch.unique(probabilities, sorted=True, return_counts=True)
+    total = int(probabilities.numel())
+    cumulative = torch.cumsum(counts.to(dtype=torch.int64), dim=0)
+    candidates: list[tuple[float, float]] = [
+        (0.0, 1.0),
+        (1.0, float((probabilities >= 1.0).to(dtype=torch.float64).mean().item())),
+    ]
+
+    for index, value in enumerate(values):
+        before = int(cumulative[index - 1].item()) if index else 0
+        candidates.append((float(value.item()), (total - before) / total))
+        if index + 1 < values.numel():
+            upper = values[index + 1]
+            midpoint = float(((value + upper) * 0.5).item())
+            candidates.append((midpoint, (total - int(cumulative[index].item())) / total))
+
+    threshold, hard_rate = min(
+        candidates,
+        key=lambda candidate: (abs(candidate[1] - target_rate), candidate[0]),
     )
     return ThresholdCalibration(
         threshold=threshold,

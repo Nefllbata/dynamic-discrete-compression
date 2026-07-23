@@ -17,3 +17,10 @@ outputs/
 *.pth
 *.ckpt
 *.npz
+
+# Generated local audit evidence (audit/README.md is tracked)
+audit/environment.json
+audit/pilot_environment.json
+audit/preflight.json
+audit/submission_audit.json
+audit/logs/

@@ -673,6 +673,13 @@ def test_adaptive_cpu_smoke_training_records_phase_budget_and_token_diagnostics(
     assert checkpoint["target_rate_current"] == pytest.approx(0.5)
     assert checkpoint["lambda_budget_current"] == pytest.approx(1.0)
     assert checkpoint["gate_threshold"] == pytest.approx(0.5)
+    assert result.best_checkpoint.name == "best_budget.pt"
+    assert result.best_checkpoint.is_file()
+    assert (result.best_checkpoint.parent / "best.pt").is_file()
+    assert (result.best_checkpoint.parent / "checkpoint_selection.json").is_file()
+    metadata = checkpoint["metadata"]
+    assert metadata["initialization"]["gate_reinitialized_on_init"] is False
+    assert "dynamic_checkpoint_selector" in metadata
 
     output_dir = Path(str(config["project"]["output_dir"]))
     assert load_config(str(output_dir / "resolved_config.yaml")) == config
@@ -710,6 +717,13 @@ def test_adaptive_cpu_smoke_training_records_phase_budget_and_token_diagnostics(
         "gate_probability_mean",
         "gate_probability_std",
         "gate_probability_entropy",
+        "gate_probability_min",
+        "gate_probability_max",
+        "gate_probability_p01",
+        "gate_probability_p50",
+        "gate_probability_p99",
+        "gate_logit_mean",
+        "gate_logit_std",
         "coarse_perplexity",
         "fine_perplexity",
         "coarse_dead_code_fraction",
@@ -718,6 +732,11 @@ def test_adaptive_cpu_smoke_training_records_phase_budget_and_token_diagnostics(
     assert diagnostics.issubset(records[-1])
     assert diagnostics.issubset(records[-1]["train"])
     assert diagnostics.issubset(records[-1]["val"])
+    assert {
+        "gate_parameter_grad_norm",
+        "coarse_upsampler_grad_norm",
+        "fine_path_grad_norm",
+    }.issubset(records[-1]["train"])
     assert records[0]["budget_loss"] == pytest.approx(0.0)
     assert records[1]["hardening_loss"] == pytest.approx(0.0)
     assert records[1]["tv_loss"] == pytest.approx(0.0)

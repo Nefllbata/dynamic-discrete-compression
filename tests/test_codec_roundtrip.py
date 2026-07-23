@@ -11,6 +11,7 @@ import torch
 
 from compression.bitrate import packet_bitrate, serialized_bits
 from compression.format import TokenFormatError, load_packet, save_packet
+from encode import encode_input
 from models.adaptive_cfrvq import AdaptiveCFRVQ
 
 
@@ -60,6 +61,80 @@ def test_packet_save_load_and_decode_are_equivalent(tmp_path: Path) -> None:
             array.dtype not in (np.dtype(np.float16), np.dtype(np.float32))
             for array in (archive[name] for name in archive.files)
         )
+
+
+def test_direct_adaptive_reconstruction_equals_independent_packet_decode() -> None:
+    """The direct VQ forward value must reproduce from its discrete packet exactly."""
+    torch.manual_seed(19)
+    model = AdaptiveCFRVQ(gate_initial_rate=0.5).cpu().eval()
+    image = torch.rand(1, 3, 128, 128)
+
+    direct = model(image, gate_mode="dynamic", threshold=0.5).reconstruction
+    packet = model.encode_to_tokens(image, threshold=0.5)[0]
+    decoded = model.decode_tokens([packet])
+
+    assert torch.equal(direct, decoded)
+
+
+def test_batched_direct_reconstruction_equals_batched_packet_decode() -> None:
+    """Independent decode must preserve direct batch geometry through coarse upsampling."""
+    torch.manual_seed(23)
+    model = AdaptiveCFRVQ(gate_initial_rate=0.5).cpu().eval()
+    images = torch.rand(2, 3, 128, 128)
+
+    direct = model(images, gate_mode="dynamic", threshold=0.5).reconstruction
+    packets = model.encode_to_tokens(images, threshold=0.5)
+    decoded = model.decode_tokens(packets)
+
+    assert torch.equal(direct, decoded)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA batch-geometry coverage")
+def test_cuda_batched_direct_reconstruction_equals_packet_decode() -> None:
+    """GPU decode must not change coarse-upsample batch geometry packet by packet."""
+    torch.manual_seed(29)
+    model = AdaptiveCFRVQ(gate_initial_rate=0.5).cuda().eval()
+    images = torch.rand(2, 3, 128, 128, device="cuda")
+
+    direct = model(images, gate_mode="dynamic", threshold=0.5).reconstruction
+    packets = model.encode_to_tokens(images, threshold=0.5)
+    decoded = model.decode_tokens(packets)
+
+    assert torch.equal(direct, decoded)
+
+
+def test_cli_encoder_uses_the_configured_inference_batch_size(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Codec CLI encoding must preserve evaluation's batch geometry by default."""
+    model = AdaptiveCFRVQ(coarse_codebook_size=8, fine_codebook_size=8).cpu().eval()
+    observed_batch_sizes: list[int] = []
+    original_encode = model.encode_to_tokens
+
+    def record_batch(images: torch.Tensor, threshold: float = 0.5):
+        observed_batch_sizes.append(int(images.shape[0]))
+        return original_encode(images, threshold=threshold)
+
+    monkeypatch.setattr("encode._load_adaptive_model", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr(model, "encode_to_tokens", record_batch)
+    source = tmp_path / "images"
+    source.mkdir()
+    for index in range(3):
+        from PIL import Image
+
+        Image.new("RGB", (24, 25), (index * 30, 40, 80)).save(source / f"{index}.png")
+
+    result = encode_input(
+        {"data": {"image_size": 128, "batch_size": 2}},
+        tmp_path / "unused.pt",
+        input_path=source,
+        output_dir=tmp_path / "tokens",
+        device="cpu",
+    )
+
+    assert result.image_count == 3
+    assert observed_batch_sizes == [2, 1]
 
 
 def test_zero_and_full_fine_packets_have_exact_costs(

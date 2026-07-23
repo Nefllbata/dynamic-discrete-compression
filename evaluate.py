@@ -128,7 +128,7 @@ def calibrate_gate_threshold(
     model: AdaptiveCFRVQ,
     val_loader: DataLoader[Any] | Sequence[Mapping[str, object]],
     target_rate: float,
-    candidate_thresholds: Sequence[float],
+    candidate_thresholds: Sequence[float] | None = None,
 ) -> ThresholdCalibration:
     """Calibrate one hard threshold using validation gate probabilities only.
 
@@ -258,7 +258,14 @@ def evaluate_checkpoint(
                 {
                     "split": "val",
                     "target_rate": _target_rate(active_config),
-                    "candidate_thresholds": list(_threshold_candidates(candidate_thresholds)),
+                    "calibration_method": (
+                        "empirical_order_statistic"
+                        if candidate_thresholds is None
+                        else "explicit_candidates"
+                    ),
+                    "candidate_thresholds": (
+                        [] if candidate_thresholds is None else list(_threshold_candidates(candidate_thresholds))
+                    ),
                     "threshold": calibration.threshold,
                     "actual_average_hard_rate": calibration.hard_rate,
                     "average_tokens": calibration.average_tokens,
@@ -549,7 +556,11 @@ def _resolve_dynamic_threshold(
             model,
             loader,
             target_rate=_target_rate(config),
-            candidate_thresholds=_threshold_candidates(candidate_thresholds),
+            candidate_thresholds=(
+                None
+                if candidate_thresholds is None
+                else _threshold_candidates(candidate_thresholds)
+            ),
         )
         return calibration.threshold, calibration
     if threshold is not None:
@@ -958,9 +969,9 @@ def _target_rate(config: Mapping[str, Any]) -> float:
     return _validate_probability(budget.get("target_rate_final"), "budget.target_rate_final")
 
 
-def _threshold_candidates(values: Sequence[float] | None) -> tuple[float, ...]:
-    """Use caller candidates or a deterministic 0.00-to-1.00 validation grid."""
-    candidates: Sequence[float] = tuple(index / 100.0 for index in range(101)) if values is None else values
+def _threshold_candidates(values: Sequence[float]) -> tuple[float, ...]:
+    """Validate an explicitly requested deterministic calibration candidate set."""
+    candidates: Sequence[float] = values
     if isinstance(candidates, (str, bytes)) or not isinstance(candidates, Sequence) or not candidates:
         raise ValueError("candidate_thresholds must be a nonempty sequence")
     return tuple(sorted({_validate_probability(value, "candidate threshold") for value in candidates}))

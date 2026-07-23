@@ -123,7 +123,13 @@ def budget_terms(
         ValueError: If the probabilities or selected rate formulation are invalid.
     """
     _validate_gate_probs(gate_probs)
-    soft_rate = gate_probs.mean()
+    # The product p * (1 - p) is particularly vulnerable to cancellation in
+    # fp16 when p is near 0.5.  Under a GradScaler this can turn two large,
+    # opposing half-precision backward contributions into NaNs even though the
+    # forward loss is finite.  Keep all differentiable budget math in fp32;
+    # the cast's backward pass still connects to the original gate tensor.
+    probabilities = gate_probs.float()
+    soft_rate = probabilities.mean()
 
     if mode == "target":
         if lambda_rate is not None:
@@ -138,12 +144,12 @@ def budget_terms(
     else:
         raise ValueError("mode must be either 'target' or 'lagrangian'")
 
-    hardening_loss = (gate_probs * (1.0 - gate_probs)).mean()
-    tv_loss = _total_variation(gate_probs)
+    hardening_loss = (probabilities * (1.0 - probabilities)).mean()
+    tv_loss = _total_variation(probabilities)
     if group_mask is None:
-        hard_rate = (gate_probs.detach() >= 0.5).to(dtype=gate_probs.dtype).mean()
+        hard_rate = (probabilities.detach() >= 0.5).to(dtype=probabilities.dtype).mean()
     else:
-        hard_rate = _validated_group_mask(group_mask, gate_probs).mean()
+        hard_rate = _validated_group_mask(group_mask, probabilities).mean()
 
     return BudgetLossOutput(
         budget_loss=budget_loss,

@@ -9,13 +9,15 @@ if [[ ! "${SWEEP_EPOCHS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "SWEEP_EPOCHS must be a positive integer, got '${SWEEP_EPOCHS}'" >&2
   exit 2
 fi
-if [[ "${SWEEP_EPOCHS}" == "1" ]]; then
+if (( SWEEP_EPOCHS < 3 )); then
   SWEEP_RAMP_EPOCHS=0
 else
-  SWEEP_RAMP_EPOCHS="${SWEEP_RAMP_EPOCHS:-${SWEEP_EPOCHS}}"
+  # Keep at least one post-ramp epoch: dynamic best-budget selection never
+  # promotes a checkpoint from inside the budget ramp.
+  SWEEP_RAMP_EPOCHS="${SWEEP_RAMP_EPOCHS:-$((SWEEP_EPOCHS - 1))}"
 fi
-if [[ ! "${SWEEP_RAMP_EPOCHS}" =~ ^[0-9]+$ ]] || (( SWEEP_RAMP_EPOCHS > SWEEP_EPOCHS )) || [[ "${SWEEP_RAMP_EPOCHS}" == "1" ]]; then
-  echo "SWEEP_RAMP_EPOCHS must be 0 or an integer in [2, SWEEP_EPOCHS]" >&2
+if [[ ! "${SWEEP_RAMP_EPOCHS}" =~ ^[0-9]+$ ]] || (( SWEEP_RAMP_EPOCHS >= SWEEP_EPOCHS )) || [[ "${SWEEP_RAMP_EPOCHS}" == "1" ]]; then
+  echo "SWEEP_RAMP_EPOCHS must be 0 or an integer in [2, SWEEP_EPOCHS-1] so a post-ramp checkpoint exists" >&2
   exit 2
 fi
 

@@ -151,11 +151,12 @@ def _build_adaptive_cfrvq(model_config: Mapping[str, Any]) -> AdaptiveCFRVQ:
     gate = model_config.get("gate")
     if not isinstance(gate, Mapping):
         raise ValueError("Configuration field 'model.gate' must be a mapping")
-    initial_rate = _required_gate_probability(gate, "initial_rate")
+    initial_rate = _required_open_gate_probability(gate, "initial_rate")
     temperature = _required_finite_real(gate, "temperature", prefix="model.gate")
     if temperature <= 0.0:
         raise ValueError("Configuration field 'model.gate.temperature' must be positive")
     threshold = _required_gate_probability(gate, "threshold")
+    output_weight_std = _optional_positive_gate_real(gate, "output_weight_std", default=1e-3)
     mode = gate.get("mode")
     if not isinstance(mode, str) or mode not in {"coarse", "full", "dynamic", "static"}:
         raise ValueError(
@@ -171,6 +172,7 @@ def _build_adaptive_cfrvq(model_config: Mapping[str, Any]) -> AdaptiveCFRVQ:
         dead_code_threshold=dead_code_threshold,
         gate_initial_rate=initial_rate,
         gate_temperature=temperature,
+        gate_output_weight_std=output_weight_std,
     )
 
 
@@ -181,6 +183,31 @@ def _required_gate_probability(gate: Mapping[str, Any], key: str) -> float:
         raise ValueError(
             f"Configuration field 'model.gate.{key}' must be in [0, 1]"
         )
+    return value
+
+
+def _required_open_gate_probability(gate: Mapping[str, Any], key: str) -> float:
+    """Read a gate initialization probability that cannot saturate sigmoid."""
+    value = _required_finite_real(gate, key, prefix="model.gate")
+    if not 0.0 < value < 1.0:
+        raise ValueError(
+            f"Configuration field 'model.gate.{key}' must be strictly between 0 and 1"
+        )
+    return value
+
+
+def _optional_positive_gate_real(
+    gate: Mapping[str, Any],
+    key: str,
+    *,
+    default: float,
+) -> float:
+    """Read one optional positive gate initialization setting with a full key path."""
+    if key not in gate:
+        return default
+    value = _required_finite_real(gate, key, prefix="model.gate")
+    if value <= 0.0:
+        raise ValueError(f"Configuration field 'model.gate.{key}' must be positive")
     return value
 
 

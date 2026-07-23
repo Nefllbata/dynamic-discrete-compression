@@ -80,6 +80,16 @@ def _require_non_negative_int(
     return value
 
 
+def _optional_class_limit(data: Mapping[str, Any]) -> int | None:
+    """Read an optional positive deterministic cap on sorted class directories."""
+    if "class_limit" not in data:
+        return None
+    value = _require_non_negative_int(data, "class_limit")
+    if value == 0:
+        raise ValueError("data.class_limit must be positive when provided, got 0")
+    return value
+
+
 def _require_path(data: Mapping[str, Any], key: str) -> Path:
     """Read and resolve a filesystem path from the data configuration."""
     value = data.get(key)
@@ -355,7 +365,8 @@ def create_manifests(config: dict[str, Any]) -> dict[str, Path]:
     Args:
         config: Configuration mapping containing ``data.root``,
             ``data.manifest_dir``, the three per-class maxima, ``data.seed``, and
-            ``data.num_classes``.
+            ``data.num_classes``.  Optional ``data.class_limit`` selects a stable
+            lexicographic subset of class directories before splitting.
 
     Returns:
         Absolute paths keyed by ``train``, ``val``, ``test``, and ``classes``.
@@ -386,7 +397,19 @@ def create_manifests(config: dict[str, Any]) -> dict[str, Path]:
         "test": _require_non_negative_int(data, "max_test_per_class"),
     }
 
-    classes = _discover_classes(root)
+    discovered_classes = _discover_classes(root)
+    class_limit = _optional_class_limit(data)
+    if class_limit is not None:
+        if len(discovered_classes) < class_limit:
+            raise ValueError(
+                f"data.class_limit requests {class_limit} classes, but data.root "
+                f"contains only {len(discovered_classes)} class directories"
+            )
+        # _discover_classes sorts by name, so this subset is stable across
+        # machines and needs no source-data copies or extra random sampling.
+        classes = discovered_classes[:class_limit]
+    else:
+        classes = discovered_classes
     if len(classes) != num_classes:
         _LOGGER.warning(
             "Discovered %d classes, but data.num_classes requests %d",

@@ -1,0 +1,55 @@
+experiment:
+  name: pilot_fixed_vq
+  description: Bounded real-image pilot for the independent 256-token FixedVQVAE baseline.
+  comparison_group: pilot_r050
+
+project:
+  output_dir: outputs/pilot/fixed
+
+data:
+  root: data/images
+  manifest_dir: data/manifests/pilot
+  image_size: 128
+  num_classes: 20
+  class_limit: 20
+  max_train_per_class: 100
+  max_val_per_class: 20
+  max_test_per_class: 20
+  batch_size: 16
+  num_workers: 4
+  seed: 42
+
+train:
+  seed: 42
+  amp: true
+  epochs: 8
+  learning_rate: 0.0002
+  betas: [0.9, 0.99]
+  weight_decay: 0.0001
+  warmup_epochs: 1
+  min_learning_rate: 0.0
+  gradient_clip_norm: 1.0
+  accumulate_steps: 1
+  log_interval: 10
+  max_reconstructions: 8
+
+loss:
+  ssim_weight: 0.2
+
+metrics:
+  dead_code_usage_threshold: 0.00001
+
+evaluation:
+  max_reconstructions: 8
+
+tokenization:
+  payload_tokens: 256
+  side_bits: 0
+
+model:
+  name: fixed_vq
+  embedding_dim: 128
+  codebook_size: 512
+  ema_decay: 0.99
+  commitment_beta: 0.25
+  dead_code_threshold: 1.0

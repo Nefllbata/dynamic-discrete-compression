@@ -473,3 +473,16 @@ def test_quantized_tensor_uses_a_straight_through_encoder_gradient() -> None:
     assert latents.grad is not None
     torch.testing.assert_close(latents.grad, torch.ones_like(latents))
     assert quantizer.embedding.weight.requires_grad is False
+
+
+def test_straight_through_forward_value_is_bit_exact_codebook_lookup() -> None:
+    """Codec decoding needs the forward VQ tensor to equal the serialized code values exactly."""
+    quantizer = EMAVectorQuantizer(codebook_size=8, embedding_dim=4).eval()
+    latents = torch.randn(2, 4, 3, 3, requires_grad=True)
+
+    output = quantizer(latents)
+
+    assert torch.equal(output.quantized, quantizer.lookup(output.indices))
+    output.quantized.sum().backward()
+    assert latents.grad is not None
+    torch.testing.assert_close(latents.grad, torch.ones_like(latents))

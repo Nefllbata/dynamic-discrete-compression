@@ -21,7 +21,7 @@ experiments:
     initialization: weights_only_shared_pretrain
     expected_gate_mode: dynamic
     comparison_group: dynamic_rates
-    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, logs/epochs.jsonl]
+    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, checkpoints/best_budget.pt, checkpoints/checkpoint_selection.json, logs/epochs.jsonl]
     status: not_run
   - id: dynamic_r050
     description: Dynamic Phase C branch with target rho 0.50.
@@ -29,7 +29,7 @@ experiments:
     initialization: weights_only_shared_pretrain
     expected_gate_mode: dynamic
     comparison_group: dynamic_rates
-    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, logs/epochs.jsonl]
+    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, checkpoints/best_budget.pt, checkpoints/checkpoint_selection.json, logs/epochs.jsonl]
     status: not_run
   - id: dynamic_r075
     description: Dynamic Phase C branch with target rho 0.75.
@@ -37,7 +37,7 @@ experiments:
     initialization: weights_only_shared_pretrain
     expected_gate_mode: dynamic
     comparison_group: dynamic_rates
-    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, logs/epochs.jsonl]
+    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, checkpoints/best_budget.pt, checkpoints/checkpoint_selection.json, logs/epochs.jsonl]
     status: not_run
   - id: static_192
     description: Static 192-payload-token baseline from the shared pretrain.
@@ -77,7 +77,7 @@ experiments:
     initialization: weights_only_shared_pretrain
     expected_gate_mode: dynamic
     comparison_group: lambda_budget_sweep_r050
-    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, logs/epochs.jsonl]
+    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, checkpoints/best_budget.pt, checkpoints/checkpoint_selection.json, logs/epochs.jsonl]
     status: not_run
   - id: lambda_budget_10
     description: Dynamic rho 0.50 budget-weight ablation with lambda 10.
@@ -85,7 +85,7 @@ experiments:
     initialization: weights_only_shared_pretrain
     expected_gate_mode: dynamic
     comparison_group: lambda_budget_sweep_r050
-    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, logs/epochs.jsonl]
+    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, checkpoints/best_budget.pt, checkpoints/checkpoint_selection.json, logs/epochs.jsonl]
     status: not_run
   - id: lambda_budget_50
     description: Dynamic rho 0.50 budget-weight ablation with lambda 50.
@@ -93,5 +93,5 @@ experiments:
     initialization: weights_only_shared_pretrain
     expected_gate_mode: dynamic
     comparison_group: lambda_budget_sweep_r050
-    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, logs/epochs.jsonl]
+    required_outputs: [resolved_config.yaml, checkpoints/last.pt, checkpoints/best.pt, checkpoints/best_budget.pt, checkpoints/checkpoint_selection.json, logs/epochs.jsonl]
     status: not_run

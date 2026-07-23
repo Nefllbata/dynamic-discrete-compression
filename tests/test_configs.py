@@ -58,6 +58,12 @@ def test_dynamic_presets_expose_target_budget_phases_and_mask_side_bits(
     assert config["budget"]["target_rate_final"] == target_rate
     assert config["budget"]["lambda_budget_final"] == 10.0
     assert config["tokenization"]["side_bits"] == 64
+    assert config["model"]["gate"]["initial_rate"] == pytest.approx(0.5)
+    assert config["train"]["reinitialize_gate_on_init"] is True
+    assert config["checkpoint"] == {
+        "max_soft_rate_error": 0.03,
+        "dynamic_selection_metric": "reconstruction_loss",
+    }
     assert config["train"]["phases"] == {
         "coarse_epochs": 0,
         "full_epochs": 0,
@@ -84,6 +90,8 @@ def test_static_presets_declare_fixed_refinement_and_no_mask_side_bits(
     }
     assert config["model"]["gate"]["static_rate"] == pytest.approx(groups / 64)
     assert config["budget"]["target_rate_final"] == pytest.approx(groups / 64)
+    assert config["model"]["gate"]["initial_rate"] == pytest.approx(0.5)
+    assert config["train"]["reinitialize_gate_on_init"] is False
 
 
 def test_lambda_ablations_keep_the_r050_architecture_and_only_change_lambda() -> None:

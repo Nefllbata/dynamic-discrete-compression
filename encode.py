@@ -58,6 +58,7 @@ def encode_input(
     output_dir: str | Path,
     threshold: float = 0.5,
     device: torch.device | str | None = None,
+    batch_size: int | None = None,
     logger: logging.Logger | None = None,
 ) -> EncodeResult:
     """Encode one image or a directory of images into one NPZ packet each.
@@ -72,6 +73,7 @@ def encode_input(
     destination = _prepare_empty_directory(output_dir, "encode output_dir")
     summary_path = destination / "encode_summary.csv"
     image_size = _image_size(config)
+    inference_batch_size = _inference_batch_size(config, batch_size)
     transform = build_eval_transform(image_size)
     active_logger = logger or configure_console_logger("dynamic_discrete_compression.encode")
     filenames: set[str] = set()
@@ -79,27 +81,34 @@ def encode_input(
     with summary_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=_SUMMARY_FIELDS)
         writer.writeheader()
-        for source in source_images:
-            image = _load_image_tensor(source, transform).unsqueeze(0).to(runtime_device)
-            packet = model.encode_to_tokens(image, threshold=threshold)[0]
-            image_id = _stable_id(source)
-            token_name = _unique_name(image_id, ".npz", filenames)
-            token_path = save_packet(destination / token_name, packet)
-            rate = packet_bitrate(packet)
-            writer.writerow(
-                {
-                    "id": image_id,
-                    "source_path": str(source),
-                    "token_file": str(token_path),
-                    "selected_groups": rate.selected_groups,
-                    "token_count": rate.token_count,
-                    "token_bits": rate.token_bits,
-                    "mask_bits": rate.mask_bits,
-                    "core_bits": rate.core_bits,
-                    "core_bpp": repr(rate.bpp),
-                    "serialized_bytes": token_path.stat().st_size,
-                }
-            )
+        for start in range(0, len(source_images), inference_batch_size):
+            sources = source_images[start : start + inference_batch_size]
+            images = torch.stack([_load_image_tensor(source, transform) for source in sources]).to(runtime_device)
+            packets = model.encode_to_tokens(images, threshold=threshold)
+            if len(packets) != len(sources):  # Defensive against a malformed codec implementation.
+                raise RuntimeError(
+                    "encode_to_tokens returned a packet count that does not match the input batch "
+                    f"({len(packets)} packets for {len(sources)} images)"
+                )
+            for source, packet in zip(sources, packets, strict=True):
+                image_id = _stable_id(source)
+                token_name = _unique_name(image_id, ".npz", filenames)
+                token_path = save_packet(destination / token_name, packet)
+                rate = packet_bitrate(packet)
+                writer.writerow(
+                    {
+                        "id": image_id,
+                        "source_path": str(source),
+                        "token_file": str(token_path),
+                        "selected_groups": rate.selected_groups,
+                        "token_count": rate.token_count,
+                        "token_bits": rate.token_bits,
+                        "mask_bits": rate.mask_bits,
+                        "core_bits": rate.core_bits,
+                        "core_bpp": repr(rate.bpp),
+                        "serialized_bytes": token_path.stat().st_size,
+                    }
+                )
     active_logger.info(
         "Encoded %d image(s) to %s; summary: %s",
         len(source_images),
@@ -198,6 +207,16 @@ def _image_size(config: Mapping[str, Any]) -> int:
     return image_size
 
 
+def _inference_batch_size(config: Mapping[str, Any], requested: int | None) -> int:
+    """Use an explicit codec batch size or the configured evaluation batch size."""
+    if requested is None:
+        data = config.get("data") if isinstance(config, Mapping) else None
+        requested = data.get("batch_size") if isinstance(data, Mapping) else None
+    if type(requested) is not int or requested <= 0:
+        raise ValueError("codec inference batch_size must be a positive integer")
+    return requested
+
+
 def _prepare_empty_directory(path: str | Path, name: str) -> Path:
     """Create a new/empty output directory without deleting existing files."""
     if not isinstance(path, (str, Path)) or (isinstance(path, str) and not path):
@@ -237,6 +256,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", required=True, help="New or empty token output directory")
     parser.add_argument("--threshold", type=float, default=0.5, help="Hard gate threshold in [0, 1]")
     parser.add_argument("--device", help="Optional torch device such as cpu or cuda")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        help="Optional codec inference batch size; defaults to data.batch_size for evaluator parity",
+    )
     parser.add_argument("overrides", nargs="*", metavar="KEY=VALUE")
     return parser.parse_args(argv)
 
@@ -253,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=args.output,
         threshold=args.threshold,
         device=args.device,
+        batch_size=args.batch_size,
         logger=logger,
     )
     return 0

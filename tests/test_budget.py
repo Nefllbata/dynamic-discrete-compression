@@ -9,6 +9,7 @@ import torch
 
 from losses import BudgetLossOutput, budget_terms
 from metrics import TokenMetricOutput, ema_usage, token_metrics
+from models.gating import GroupGate
 
 
 def test_target_budget_loss_is_zero_when_soft_rate_matches_target() -> None:
@@ -44,6 +45,37 @@ def test_budget_terms_provide_finite_gradient_through_gate_probabilities() -> No
     assert gate_probs.grad is not None
     assert torch.isfinite(gate_probs.grad).all()
     assert bool(torch.any(gate_probs.grad != 0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA AMP")
+def test_hardening_gradient_stays_finite_under_cuda_amp_scaling() -> None:
+    """The half-probability gate is safe with the production GradScaler path."""
+    torch.manual_seed(23)
+    gate = GroupGate(initial_rate=0.5).cuda().train()
+    with torch.no_grad():
+        gate.output.weight.zero_()
+        gate.output.bias.zero_()
+    optimizer = torch.optim.AdamW(gate.parameters(), lr=1e-4)
+    scaler = torch.amp.GradScaler("cuda", enabled=True)
+    features = torch.randn(2, 256, 8, 8, device="cuda")
+
+    with torch.autocast(device_type="cuda", dtype=torch.float16):
+        _logits, probabilities = gate(features)
+        loss = 0.01 * budget_terms(
+            probabilities,
+            mode="target",
+            target_rate=1.0,
+        ).hardening_loss
+    scaler.scale(loss).backward()
+    scaler.unscale_(optimizer)
+
+    gradients = [
+        parameter.grad
+        for parameter in gate.parameters()
+        if parameter.requires_grad
+    ]
+    assert gradients
+    assert all(gradient is not None and torch.isfinite(gradient).all() for gradient in gradients)
 
 
 def test_optimizing_logits_moves_soft_rate_toward_target() -> None:

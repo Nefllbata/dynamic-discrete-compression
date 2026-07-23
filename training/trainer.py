@@ -14,6 +14,7 @@ import logging
 import math
 from numbers import Real
 from pathlib import Path
+import shutil
 from typing import Any
 
 import torch
@@ -31,6 +32,7 @@ from metrics.image_metrics import (
 from metrics.token_metrics import deterministic_static_mask, ema_usage, token_metrics
 from models.adaptive_cfrvq import AdaptiveCFRVQ, AdaptiveOutput
 from models.vqvae import FixedVQOutput, FixedVQVAE
+from training.checkpoint_selection import DynamicCheckpointSelector
 from training.phase_schedule import PhaseSchedule, PhaseState
 from utils.checkpoint import (
     load_checkpoint,
@@ -312,7 +314,16 @@ class _AdaptiveMetricAccumulator:
         self._gate_square_sum = 0.0
         self._hard_sum = 0.0
         self._gate_entropy_sum = 0.0
+        self._gate_logit_sum = 0.0
+        self._gate_logit_square_sum = 0.0
+        self._gate_probability_values: list[torch.Tensor] = []
         self._token_counts: list[torch.Tensor] = []
+        self._gradient_sums = {
+            "gate_parameter_grad_norm": 0.0,
+            "coarse_upsampler_grad_norm": 0.0,
+            "fine_path_grad_norm": 0.0,
+        }
+        self._gradient_count = 0
 
     def update(
         self,
@@ -322,6 +333,7 @@ class _AdaptiveMetricAccumulator:
         losses: _AdaptiveLossTerms,
         reconstruction: ReconstructionLossOutput,
         metrics: ImageMetricOutput,
+        gradient_diagnostics: Mapping[str, float] | None = None,
     ) -> None:
         """Record one batch using its actual hard groups and token totals."""
         if batch_size <= 0:
@@ -354,9 +366,13 @@ class _AdaptiveMetricAccumulator:
         if group_count <= 0:
             raise ValueError("adaptive gate probabilities must not be empty")
         gate_probs = output.gate_probs.detach().to(dtype=torch.float64)
+        gate_logits = torch.logit(gate_probs.clamp(min=1e-6, max=1.0 - 1e-6))
         self._group_count += group_count
         self._gate_sum += float(gate_probs.sum().item())
         self._gate_square_sum += float(gate_probs.square().sum().item())
+        self._gate_logit_sum += float(gate_logits.sum().item())
+        self._gate_logit_square_sum += float(gate_logits.square().sum().item())
+        self._gate_probability_values.append(gate_probs.to(device="cpu"))
         self._hard_sum += float(
             gate_metrics.hard_rate.detach().float().item() * group_count
         )
@@ -364,6 +380,13 @@ class _AdaptiveMetricAccumulator:
             gate_metrics.gate_probability_entropy.detach().float().item() * group_count
         )
         self._token_counts.append(output.token_count.detach().to(device="cpu", dtype=torch.float64))
+        if gradient_diagnostics is not None:
+            for name in self._gradient_sums:
+                value = gradient_diagnostics.get(name)
+                if value is None or not math.isfinite(value):
+                    raise FloatingPointError(f"{name} must be finite before logging")
+                self._gradient_sums[name] += value
+            self._gradient_count += 1
         self._sample_count += batch_size
 
     def as_dict(
@@ -379,12 +402,24 @@ class _AdaptiveMetricAccumulator:
             name: value / self._sample_count for name, value in self._totals.items()
         }
         token_values = torch.cat(self._token_counts)
+        gate_probability_values = torch.cat(self._gate_probability_values)
         token_quantiles = torch.quantile(
             token_values,
             torch.tensor([0.10, 0.25, 0.50, 0.75, 0.90], dtype=token_values.dtype),
         )
         gate_mean = self._gate_sum / self._group_count
         gate_variance = max(0.0, self._gate_square_sum / self._group_count - gate_mean**2)
+        gate_logit_mean = self._gate_logit_sum / self._group_count
+        gate_logit_variance = max(
+            0.0,
+            self._gate_logit_square_sum / self._group_count - gate_logit_mean**2,
+        )
+        gate_probability_quantiles = torch.quantile(
+            gate_probability_values,
+            torch.tensor(
+                [0.01, 0.50, 0.99], dtype=gate_probability_values.dtype
+            ),
+        )
         report.update(
             {
                 "soft_rate": gate_mean,
@@ -401,6 +436,13 @@ class _AdaptiveMetricAccumulator:
                 "gate_probability_mean": gate_mean,
                 "gate_probability_std": math.sqrt(gate_variance),
                 "gate_probability_entropy": self._gate_entropy_sum / self._group_count,
+                "gate_probability_min": float(gate_probability_values.min().item()),
+                "gate_probability_max": float(gate_probability_values.max().item()),
+                "gate_probability_p01": float(gate_probability_quantiles[0].item()),
+                "gate_probability_p50": float(gate_probability_quantiles[1].item()),
+                "gate_probability_p99": float(gate_probability_quantiles[2].item()),
+                "gate_logit_mean": gate_logit_mean,
+                "gate_logit_std": math.sqrt(gate_logit_variance),
                 "coarse_dead_code_fraction": _ema_dead_code_fraction(
                     model.coarse_quantizer.ema_cluster_size,
                     threshold=dead_code_usage_threshold,
@@ -419,6 +461,10 @@ class _AdaptiveMetricAccumulator:
             + self._totals["fine_perplexity"] / self._sample_count
         )
         report["token_count"] = report["avg_tokens"]
+        for name, value in self._gradient_sums.items():
+            report[name] = (
+                None if self._gradient_count == 0 else value / self._gradient_count
+            )
         return report
 
 
@@ -432,6 +478,55 @@ def _ema_dead_code_fraction(
         return float(dead_code_fraction(ema_usage(ema_cluster_size), threshold).item())
     except ValueError:
         return None
+
+
+def _gate_probability_diagnostics(gate_probs: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Compute gate distribution diagnostics from an already-produced forward output."""
+    if gate_probs.numel() == 0:
+        raise ValueError("gate_probs must not be empty for diagnostics")
+    probabilities = gate_probs.detach().float()
+    logits = torch.logit(probabilities.clamp(min=1e-6, max=1.0 - 1e-6))
+    quantiles = torch.quantile(
+        probabilities.reshape(-1),
+        torch.tensor([0.01, 0.50, 0.99], device=probabilities.device),
+    )
+    return {
+        "gate_probability_min": probabilities.min(),
+        "gate_probability_max": probabilities.max(),
+        "gate_probability_p01": quantiles[0],
+        "gate_probability_p50": quantiles[1],
+        "gate_probability_p99": quantiles[2],
+        "gate_logit_mean": logits.mean(),
+        "gate_logit_std": logits.std(unbiased=False),
+    }
+
+
+def _adaptive_gradient_norms(
+    model: FixedVQVAE | AdaptiveCFRVQ,
+) -> dict[str, float]:
+    """Return pre-clip L2 norms for the adaptive paths without another forward."""
+    if not isinstance(model, AdaptiveCFRVQ):
+        return {}
+    return {
+        "gate_parameter_grad_norm": _parameter_gradient_norm(model.gate),
+        "coarse_upsampler_grad_norm": _parameter_gradient_norm(model.coarse_upsampler),
+        # The fine path has no learned VQ codebook gradients under EMA; its
+        # trainable residual producer is the shared fine encoder.
+        "fine_path_grad_norm": _parameter_gradient_norm(model.encoder),
+    }
+
+
+def _parameter_gradient_norm(module: torch.nn.Module) -> float:
+    """Return a finite L2 norm over available parameter gradients, or zero."""
+    squared_norm = 0.0
+    for parameter in module.parameters():
+        gradient = parameter.grad
+        if gradient is None:
+            continue
+        if not torch.isfinite(gradient).all():
+            return float("nan")
+        squared_norm += float(gradient.detach().float().square().sum().item())
+    return math.sqrt(squared_norm)
 
 
 _ADAPTIVE_ROOT_METRIC_FIELDS = (
@@ -457,6 +552,13 @@ _ADAPTIVE_ROOT_METRIC_FIELDS = (
     "gate_probability_mean",
     "gate_probability_std",
     "gate_probability_entropy",
+    "gate_probability_min",
+    "gate_probability_max",
+    "gate_probability_p01",
+    "gate_probability_p50",
+    "gate_probability_p99",
+    "gate_logit_mean",
+    "gate_logit_std",
     "coarse_perplexity",
     "fine_perplexity",
     "coarse_dead_code_fraction",
@@ -511,8 +613,14 @@ class FixedVQTrainer:
         self._phase_schedule: PhaseSchedule | None = None
         self._adaptive_static_stage = False
         self._adaptive_budget: Mapping[str, Any] | None = None
+        self._dynamic_checkpoint_selector: DynamicCheckpointSelector | None = None
         self._adaptive_lambda_hard = 0.0
         self._adaptive_lambda_tv = 0.0
+        self._reinitialize_gate_on_init = _read_reinitialize_gate_on_init(
+            config,
+            self.model,
+        )
+        self._gate_reinitialized_on_init = False
         (
             self._adaptive_gate_mode,
             self._adaptive_gate_threshold,
@@ -531,6 +639,10 @@ class FixedVQTrainer:
                 )
                 self._adaptive_lambda_tv = _finite_nonnegative_float(
                     budget_config.get("lambda_tv"), "budget.lambda_tv"
+                )
+                self._dynamic_checkpoint_selector = _build_dynamic_checkpoint_selector(
+                    config,
+                    self._phase_schedule,
                 )
         self.logger = logger if logger is not None else logging.getLogger(__name__)
 
@@ -610,6 +722,7 @@ class FixedVQTrainer:
                     "start a new run or resume from a checkpoint created by this trainer"
                 )
             _restore_dataloader_state(loaders, saved_loader_state)
+            self._restore_checkpoint_metadata(checkpoint)
             start_epoch = completed_epoch + 1
             self.logger.info(
                 "Resumed %s training from epoch %d at optimizer step %d",
@@ -651,15 +764,33 @@ class FixedVQTrainer:
             is_best = validation_total < best_metric
             if is_best:
                 best_metric = validation_total
+            is_budget_best = False
+            if self._dynamic_checkpoint_selector is not None:
+                if phase_state is None:  # pragma: no cover - constructor guards this.
+                    raise RuntimeError("dynamic checkpoint selection requires a phase state")
+                is_budget_best = self._dynamic_checkpoint_selector.consider(
+                    epoch=epoch,
+                    phase_state=phase_state,
+                    validation=val_metrics,
+                )
             completed_epoch = epoch
             self._save_epoch_checkpoints(
                 epoch=epoch,
                 global_step=global_step,
                 best_metric=best_metric,
-                is_best=is_best,
+                is_best=(is_best and self._dynamic_checkpoint_selector is None),
+                is_budget_best=is_budget_best,
                 loaders=loaders,
                 phase_state=phase_state,
             )
+            if self._dynamic_checkpoint_selector is not None:
+                selection_record = self._dynamic_checkpoint_selector.selection_record()
+                if selection_record is not None:
+                    self._dynamic_checkpoint_selector.write_selection(
+                        self.settings.output_dir
+                        / "checkpoints"
+                        / "checkpoint_selection.json"
+                    )
             assert self._epoch_log is not None
             epoch_record: dict[str, object] = {
                 "epoch": epoch,
@@ -681,10 +812,15 @@ class FixedVQTrainer:
             )
 
         checkpoint_dir = self.settings.output_dir / "checkpoints"
+        best_checkpoint = (
+            checkpoint_dir / "best_budget.pt"
+            if self._dynamic_checkpoint_selector is not None
+            else checkpoint_dir / "best.pt"
+        )
         return TrainingResult(
             output_dir=self.settings.output_dir,
             last_checkpoint=checkpoint_dir / "last.pt",
-            best_checkpoint=checkpoint_dir / "best.pt",
+            best_checkpoint=best_checkpoint,
             completed_epoch=completed_epoch,
             global_step=global_step,
             best_metric=best_metric,
@@ -752,12 +888,14 @@ class FixedVQTrainer:
             scaled_loss = losses.total / group_size
             self.scaler.scale(scaled_loss).backward()
 
+            gradient_diagnostics: Mapping[str, float] | None = None
             is_optimizer_step = (
                 (batch_index + 1) % self.settings.accumulate_steps == 0
                 or batch_index + 1 == batch_limit
             )
             if is_optimizer_step:
                 self.scaler.unscale_(self.optimizer)
+                gradient_diagnostics = _adaptive_gradient_norms(self.model)
                 clip_grad_norm_(
                     (
                         parameter
@@ -781,6 +919,7 @@ class FixedVQTrainer:
                         losses=losses,
                         reconstruction=reconstruction,
                         metrics=metric_output,
+                        gradient_diagnostics=gradient_diagnostics,
                     )
                 else:
                     perplexity, usage, token_count = self._output_statistics(output)
@@ -807,6 +946,7 @@ class FixedVQTrainer:
                     metric_output=metric_output,
                     output=output,
                     phase_state=active_phase_state,
+                    gradient_diagnostics=gradient_diagnostics,
                 )
         if isinstance(accumulator, _AdaptiveMetricAccumulator):
             assert isinstance(self.model, AdaptiveCFRVQ)
@@ -1114,6 +1254,7 @@ class FixedVQTrainer:
         metric_output: ImageMetricOutput,
         output: FixedVQOutput | AdaptiveOutput,
         phase_state: PhaseState | None,
+        gradient_diagnostics: Mapping[str, float] | None,
     ) -> None:
         """Append a train-step record without pretending unavailable metrics exist."""
         assert self._train_log is not None
@@ -1151,6 +1292,20 @@ class FixedVQTrainer:
                 output.gate_probs.detach(),
             )
             record.update(self._phase_log_fields(phase_state))
+            record.update(_gate_probability_diagnostics(output.gate_probs.detach()))
+            if gradient_diagnostics is not None:
+                record.update(gradient_diagnostics)
+            else:
+                # With accumulation, this record may precede an optimizer step;
+                # leaving the pre-clip values null is more honest than logging
+                # scaled microbatch gradients as if they were update gradients.
+                record.update(
+                    {
+                        "gate_parameter_grad_norm": None,
+                        "coarse_upsampler_grad_norm": None,
+                        "fine_path_grad_norm": None,
+                    }
+                )
             record.update(
                 {
                     "total_loss": losses.total,
@@ -1210,10 +1365,11 @@ class FixedVQTrainer:
         global_step: int,
         best_metric: float,
         is_best: bool,
+        is_budget_best: bool,
         loaders: Mapping[str, DataLoader[Any]],
         phase_state: PhaseState | None = None,
     ) -> None:
-        """Always save ``last.pt`` and update ``best.pt`` after an improvement."""
+        """Save resume state and the mode-appropriate checkpoint selection artifact."""
         checkpoint_dir = self.settings.output_dir / "checkpoints"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         dataloader_state = _capture_dataloader_state(loaders)
@@ -1222,6 +1378,7 @@ class FixedVQTrainer:
             if phase_state is None
             else phase_state.as_checkpoint_fields(self._adaptive_gate_threshold)
         )
+        metadata = self._checkpoint_metadata()
         save_checkpoint(
             checkpoint_dir / "last.pt",
             model=self.model,
@@ -1234,6 +1391,7 @@ class FixedVQTrainer:
             best_metric=best_metric,
             dataloader_state=dataloader_state,
             phase_state=checkpoint_phase_state,
+            metadata=metadata,
         )
         if is_best:
             save_checkpoint(
@@ -1248,7 +1406,70 @@ class FixedVQTrainer:
                 best_metric=best_metric,
                 dataloader_state=dataloader_state,
                 phase_state=checkpoint_phase_state,
+                metadata=metadata,
             )
+        if is_budget_best:
+            best_budget_path = checkpoint_dir / "best_budget.pt"
+            save_checkpoint(
+                best_budget_path,
+                model=self.model,
+                optimizer=self.optimizer,
+                scheduler=self.scheduler,
+                scaler=self.scaler,
+                epoch=epoch,
+                global_step=global_step,
+                config=self.config,
+                best_metric=best_metric,
+                dataloader_state=dataloader_state,
+                phase_state=checkpoint_phase_state,
+                metadata=metadata,
+            )
+            # ``best.pt`` remains for consumers of the historic interface, but
+            # dynamic branches must expose the same constrained selection.
+            shutil.copy2(best_budget_path, checkpoint_dir / "best.pt")
+
+    def _checkpoint_metadata(self) -> dict[str, object]:
+        """Return additive checkpoint metadata for branch and selector resume."""
+        metadata: dict[str, object] = {
+            "initialization": {
+                "gate_reinitialized_on_init": self._gate_reinitialized_on_init,
+            }
+        }
+        if self._dynamic_checkpoint_selector is not None:
+            metadata["dynamic_checkpoint_selector"] = (
+                self._dynamic_checkpoint_selector.state_dict()
+            )
+        return metadata
+
+    def _restore_checkpoint_metadata(self, checkpoint: Mapping[str, Any]) -> None:
+        """Restore additive state that must persist across a resume boundary."""
+        metadata = checkpoint.get("metadata")
+        if metadata is None:
+            if self._dynamic_checkpoint_selector is not None:
+                raise ValueError(
+                    "dynamic resume checkpoint is missing checkpoint-selection metadata"
+                )
+            return
+        if not isinstance(metadata, Mapping):  # guarded by checkpoint validation.
+            raise ValueError("checkpoint metadata must be a mapping")
+        initialization = metadata.get("initialization")
+        if initialization is not None:
+            if not isinstance(initialization, Mapping):
+                raise ValueError("checkpoint metadata.initialization must be a mapping")
+            gate_reinitialized = initialization.get("gate_reinitialized_on_init")
+            if type(gate_reinitialized) is not bool:
+                raise ValueError(
+                    "checkpoint metadata.initialization.gate_reinitialized_on_init "
+                    "must be bool"
+                )
+            self._gate_reinitialized_on_init = gate_reinitialized
+        if self._dynamic_checkpoint_selector is not None:
+            selector_state = metadata.get("dynamic_checkpoint_selector")
+            if not isinstance(selector_state, Mapping):
+                raise ValueError(
+                    "dynamic resume checkpoint is missing checkpoint-selection state"
+                )
+            self._dynamic_checkpoint_selector.load_state_dict(selector_state)
 
     def _check_finite_or_save_debug(
         self,
@@ -1283,6 +1504,7 @@ class FixedVQTrainer:
                 if phase_state is None
                 else phase_state.as_checkpoint_fields(self._adaptive_gate_threshold)
             ),
+            metadata=self._checkpoint_metadata(),
         )
         raise FloatingPointError(
             f"Non-finite {phase} loss at epoch {epoch}, optimizer step {global_step}; "
@@ -1324,6 +1546,7 @@ class FixedVQTrainer:
                 if phase_state is None
                 else phase_state.as_checkpoint_fields(self._adaptive_gate_threshold)
             ),
+            metadata=self._checkpoint_metadata(),
         )
         raise FloatingPointError(
             f"Non-finite gate probabilities during {split} at epoch {epoch}, "
@@ -1402,6 +1625,31 @@ class FixedVQTrainer:
                 "initialization checkpoint model state is incompatible with the current model: "
                 f"{error}"
             ) from error
+        if isinstance(self.model, AdaptiveCFRVQ) and self._reinitialize_gate_on_init:
+            gate_config = _require_mapping(
+                _require_mapping(self.config, "model", "model"),
+                "gate",
+                "model.gate",
+            )
+            initial_rate = _finite_float(
+                gate_config.get("initial_rate"),
+                "model.gate.initial_rate",
+            )
+            output_weight_std = _finite_float(
+                gate_config.get("output_weight_std", 1e-3),
+                "model.gate.output_weight_std",
+            )
+            if output_weight_std <= 0.0:
+                raise ValueError("model.gate.output_weight_std must be positive")
+            self.model.gate.reset_parameters(
+                initial_rate=initial_rate,
+                output_weight_std=output_weight_std,
+            )
+            self._gate_reinitialized_on_init = True
+            self.logger.info(
+                "Reinitialized adaptive gate after loading weights-only checkpoint; "
+                "all non-gate parameters and EMA buffers were retained"
+            )
         self.logger.info(
             "Initialized %s model/EMA weights from %s; optimizer and phase state are fresh",
             self.config["model"]["name"],
@@ -1467,6 +1715,58 @@ def _read_adaptive_gate_controls(
     if not 0.0 <= static_rate <= 1.0:
         raise ValueError("model.gate.static_rate must be in [0, 1]")
     return mode, threshold, deterministic_static_mask(static_rate)
+
+
+def _read_reinitialize_gate_on_init(
+    config: Mapping[str, Any],
+    model: FixedVQVAE | AdaptiveCFRVQ,
+) -> bool:
+    """Read the explicit branch policy for weights-only gate initialization."""
+    if not isinstance(model, AdaptiveCFRVQ):
+        return False
+    train = _require_mapping(config, "train", "train")
+    value = train.get("reinitialize_gate_on_init", False)
+    if type(value) is not bool:
+        raise TypeError("train.reinitialize_gate_on_init must be bool")
+    return value
+
+
+def _build_dynamic_checkpoint_selector(
+    config: Mapping[str, Any],
+    schedule: PhaseSchedule,
+) -> DynamicCheckpointSelector | None:
+    """Create final-budget selection only when a target-mode dynamic phase exists."""
+    if schedule.dynamic_epochs == 0:
+        return None
+    if schedule.budget_mode != "target":
+        raise ValueError(
+            "budget.mode='lagrangian' is not supported for dynamic best-budget "
+            "selection; use budget.mode='target' with target_rate_final"
+        )
+    if schedule.target_rate_final is None or schedule.lambda_budget_final is None:
+        raise RuntimeError("target-mode dynamic schedule is missing final budget controls")
+    if schedule.dynamic_ramp_epochs >= schedule.dynamic_epochs:
+        raise ValueError(
+            "train.phases.dynamic_ramp_epochs must be smaller than "
+            "train.phases.dynamic_epochs so a final-budget checkpoint can be selected"
+        )
+    checkpoint = _optional_mapping(config, "checkpoint")
+    max_soft_rate_error = _finite_nonnegative_float(
+        checkpoint.get("max_soft_rate_error", 0.03),
+        "checkpoint.max_soft_rate_error",
+    )
+    if max_soft_rate_error > 1.0:
+        raise ValueError("checkpoint.max_soft_rate_error must be in [0, 1]")
+    metric = checkpoint.get("dynamic_selection_metric", "reconstruction_loss")
+    if not isinstance(metric, str):
+        raise TypeError("checkpoint.dynamic_selection_metric must be str")
+    return DynamicCheckpointSelector(
+        target_rate_final=schedule.target_rate_final,
+        lambda_budget_final=schedule.lambda_budget_final,
+        dynamic_ramp_epochs=schedule.dynamic_ramp_epochs,
+        max_soft_rate_error=max_soft_rate_error,
+        metric=metric,
+    )
 
 
 def _token_count_log_value(token_count: torch.Tensor) -> int | list[int]:

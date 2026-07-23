@@ -110,6 +110,23 @@ def test_threshold_calibration_uses_artificial_validation_probabilities() -> Non
     assert result.average_tokens == pytest.approx(64 + 4 * 0.5 * 64)
 
 
+def test_default_calibration_resolves_sub_percent_probability_separation() -> None:
+    """Default calibration must not quantize a narrow valid gate distribution to 0.01."""
+    model = _ProbabilityOnlyModel(
+        torch.tensor([[[[0.50010, 0.50020, 0.50030, 0.50040]]]])
+    )
+    loader = [{"image": torch.zeros(1, 3, 128, 128)}]
+
+    result = calibrate_gate_threshold(
+        model,  # type: ignore[arg-type]
+        loader,  # type: ignore[arg-type]
+        target_rate=0.5,
+    )
+
+    assert 0.50020 < result.threshold < 0.50030
+    assert result.hard_rate == pytest.approx(0.5)
+
+
 def test_dynamic_test_split_rejects_uncalibrated_threshold(tmp_path: Path) -> None:
     """Test evaluation cannot silently use an uncalibrated config threshold."""
     config = _adaptive_config(tmp_path)

@@ -277,7 +277,11 @@ class EMAVectorQuantizer(nn.Module):
             width,
             channels,
         ).permute(0, 3, 1, 2)
-        quantized: torch.Tensor = z + (code_tensor - z).detach()
+        # Keep the forward value bit-exactly equal to the codebook lookup.  The
+        # algebra remains the usual straight-through estimator: its derivative
+        # with respect to ``z`` is one, while serialization/independent decode
+        # now see precisely the same latent values as direct reconstruction.
+        quantized: torch.Tensor = code_tensor + (z - z.detach())
 
         valid_flat: torch.Tensor = valid.reshape(-1)
         valid_indices: torch.LongTensor = flat_indices[valid_flat]

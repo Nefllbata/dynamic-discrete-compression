@@ -31,6 +31,7 @@ train:
   accumulate_steps: 1
   log_interval: 10
   max_reconstructions: 8
+  reinitialize_gate_on_init: false
   phases:
     coarse_epochs: 0
     full_epochs: 0
@@ -60,7 +61,7 @@ model:
   commitment_beta: 0.25
   dead_code_threshold: 1.0
   gate:
-    initial_rate: 1.0
+    initial_rate: 0.5
     temperature: 1.0
     threshold: 0.5
     mode: static
