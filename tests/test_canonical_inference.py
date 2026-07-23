@@ -42,10 +42,14 @@ def test_canonical_encode_ignores_outer_batch_size() -> None:
 
 
 @pytest.mark.cuda
-def test_external_batch_sizes_produce_identical_packets() -> None:
+def test_external_batch_sizes_produce_identical_packets(monkeypatch: pytest.MonkeyPatch) -> None:
     """CUDA canonical packet semantics are invariant to the caller batch size."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
+    # The canonical CUDA contract deliberately requires this process-level
+    # setting.  Set it inside this GPU-specific test rather than weakening the
+    # production guard for a normal ``pytest`` invocation on a CUDA host.
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     model = _model().cuda()
     images = torch.rand(2, 3, 128, 128, device="cuda")
     together = canonical_encode_batch(model, images, threshold=0.5, sample_ids=["a", "b"])

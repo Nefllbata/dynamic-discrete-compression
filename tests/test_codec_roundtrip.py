@@ -103,11 +103,11 @@ def test_cuda_batched_direct_reconstruction_equals_packet_decode() -> None:
     assert torch.equal(direct, decoded)
 
 
-def test_cli_encoder_uses_the_configured_inference_batch_size(
+def test_fast_cli_encoder_uses_the_configured_inference_batch_size(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Codec CLI encoding must preserve evaluation's batch geometry by default."""
+    """Fast exploratory encoding preserves the caller-configured batch geometry."""
     model = AdaptiveCFRVQ(coarse_codebook_size=8, fine_codebook_size=8).cpu().eval()
     observed_batch_sizes: list[int] = []
     original_encode = model.encode_to_tokens
@@ -126,10 +126,19 @@ def test_cli_encoder_uses_the_configured_inference_batch_size(
         Image.new("RGB", (24, 25), (index * 30, 40, 80)).save(source / f"{index}.png")
 
     result = encode_input(
-        {"data": {"image_size": 128, "batch_size": 2}},
+        {
+            "data": {"image_size": 128, "batch_size": 2},
+            "inference": {
+                "profile": "fast",
+                "canonical_microbatch_size": None,
+                "require_float32_model": True,
+                "allow_legacy_threshold_file": False,
+                "official_metrics_from_packets": True,
+            },
+        },
         tmp_path / "unused.pt",
         input_path=source,
-        output_dir=tmp_path / "tokens",
+        output_dir=tmp_path / "tokens_fast",
         device="cpu",
     )
 

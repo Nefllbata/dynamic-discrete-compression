@@ -168,10 +168,18 @@ def encode_input(
                 )
     if not token_records:  # pragma: no cover - input collection is nonempty
         raise RuntimeError("encoding produced no token packets")
+    # ``_load_adaptive_model`` rejects a missing checkpoint in the production
+    # CLI.  Keeping the direct library entry point usable with an injected
+    # model (for example, a focused codec test) must not turn that provenance
+    # placeholder into an accidental file read.
+    checkpoint_file = Path(checkpoint_path)
+    checkpoint_sha256 = (
+        file_sha256(checkpoint_file) if checkpoint_file.is_file() else "unavailable_for_injected_model"
+    )
     _write_encode_manifest(
         destination / "encode_manifest.json",
         model_hash=token_records[0].packet.model_hash,
-        checkpoint_sha256=file_sha256(checkpoint_path),
+        checkpoint_sha256=checkpoint_sha256,
         threshold_file_hash=threshold_hash or None,
         inference_profile=profile_name,
         canonical=profile_name == "canonical",

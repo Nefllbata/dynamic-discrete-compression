@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import subprocess
 from typing import Any, Mapping
 
 import matplotlib
@@ -24,6 +25,20 @@ from utils.config import load_config
 
 
 _VARIANTS = ("random_baseline", "kmeans_only", "kmeans_recycle")
+
+
+def _source_revision() -> str | None:
+    """Return the source commit that produced this validation-only audit."""
+    try:
+        value = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return value or None
 
 
 def _read_json(path: Path) -> Mapping[str, Any]:
@@ -233,6 +248,7 @@ def audit_codebook_variants(root: str | Path, *, device: str | torch.device = "c
         "common_coarse_checkpoint_sha256": _sha256(base / "common_coarse" / "checkpoints" / "coarse_end.pt"),
         "initial_centers_sha256": None if selected is None else _read_json(base / selected_name / "logs" / "codebook_initialization.json").get("initial_centers_sha256"),
         "manifest_hash": hashlib.sha256((manifest_dir / "val.jsonl").read_bytes()).hexdigest(),
+        "git_commit": _source_revision(),
     }
     (destination / "codebook_selection.json").write_text(json.dumps(selection, indent=2) + "\n", encoding="utf-8")
     repaired_but_quality_rejected = any(
@@ -252,6 +268,7 @@ def audit_codebook_variants(root: str | Path, *, device: str | torch.device = "c
         "selection_status": status,
         "selected_variant": selected_name,
         "test_has_not_been_used_for_selection": True,
+        "git_commit": _source_revision(),
     }
     (destination / "decision.json").write_text(json.dumps(decision, indent=2) + "\n", encoding="utf-8")
     return destination / "codebook_selection.json"
