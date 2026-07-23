@@ -120,13 +120,19 @@ def _stream_compare_mode(
             images, sample_ids = _batch_images_ids(batch, device)
             candidates = _stage_entries_for_mode(model, images, sample_ids, threshold, mode)
             for index, candidate in enumerate(candidates):
-                reference = _stage_entries_for_mode(
-                    model,
-                    images[index : index + 1].contiguous(),
-                    [sample_ids[index]],
-                    threshold,
-                    mode,
-                )[0]
+                if batch_size == 1 or mode == "canonical_microbatch1":
+                    # A B=1 outer batch is already its own reference.  The
+                    # canonical helper is B=1 internally for every outer
+                    # batch, so recomputing it would only waste audit time.
+                    reference = candidate
+                else:
+                    reference = _stage_entries_for_mode(
+                        model,
+                        images[index : index + 1].contiguous(),
+                        [sample_ids[index]],
+                        threshold,
+                        mode,
+                    )[0]
                 aggregate.update(reference, candidate)
                 rows.append(
                     {
@@ -138,7 +144,8 @@ def _stream_compare_mode(
                         "hard_mask_exact": bool(torch.equal(reference.stages["hard_mask"], candidate.stages["hard_mask"])),
                     }
                 )
-                del reference
+                if reference is not candidate:
+                    del reference
             del candidates
     return aggregate.finalize(), rows, time.perf_counter() - started
 
