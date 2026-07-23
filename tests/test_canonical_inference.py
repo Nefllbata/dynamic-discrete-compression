@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from compression.provenance import packet_semantic_hash
 from inference.canonical import (
     canonical_decode_packets,
     canonical_direct_reconstruction_batch,
@@ -38,6 +39,23 @@ def test_canonical_encode_ignores_outer_batch_size() -> None:
         assert (packet.coarse_indices == expected.coarse_indices).all()
         assert (packet.fine_mask_packed == expected.fine_mask_packed).all()
         assert (packet.fine_indices == expected.fine_indices).all()
+
+
+@pytest.mark.cuda
+def test_external_batch_sizes_produce_identical_packets() -> None:
+    """CUDA canonical packet semantics are invariant to the caller batch size."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    model = _model().cuda()
+    images = torch.rand(2, 3, 128, 128, device="cuda")
+    together = canonical_encode_batch(model, images, threshold=0.5, sample_ids=["a", "b"])
+    separated = [
+        canonical_encode_batch(model, images[index : index + 1], threshold=0.5, sample_ids=[sample_id])[0]
+        for index, sample_id in enumerate(("a", "b"))
+    ]
+    assert [packet_semantic_hash(packet) for packet in together] == [
+        packet_semantic_hash(packet) for packet in separated
+    ]
 
 
 def test_canonical_sample_order_is_preserved() -> None:
