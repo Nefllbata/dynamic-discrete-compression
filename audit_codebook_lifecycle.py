@@ -58,6 +58,7 @@ def summarize_codebook_counts(
     return {
         "total_assignments": total,
         "active_code_count": int((counts > 0).sum().item()),
+        "ema_active_code_count": int((ema >= float(dead_code_threshold)).sum().item()),
         "zero_count_dead_fraction": float((counts == 0).to(dtype=torch.float64).mean().item()),
         "ema_cluster_size_dead_fraction": float((ema < float(dead_code_threshold)).to(dtype=torch.float64).mean().item()),
         "aggregate_perplexity": aggregate_perplexity(counts),

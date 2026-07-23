@@ -10,11 +10,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
+import json
 import logging
 import math
 from numbers import Real
 from pathlib import Path
 import shutil
+import subprocess
 from typing import Any
 
 import torch
@@ -22,6 +25,8 @@ from torch.nn.utils import clip_grad_norm_
 from torch.utils.data import DataLoader
 
 from datasets.image_folder import build_dataloaders
+from datasets.codebook_init_loader import build_codebook_init_loader
+from inference.profile import canonical_inference_context
 from losses.budget import budget_terms
 from losses.reconstruction import ReconstructionLossOutput, reconstruction_loss
 from metrics.image_metrics import (
@@ -32,6 +37,8 @@ from metrics.image_metrics import (
 from metrics.token_metrics import deterministic_static_mask, ema_usage, token_metrics
 from models.adaptive_cfrvq import AdaptiveCFRVQ, AdaptiveOutput
 from models.vqvae import FixedVQOutput, FixedVQVAE
+from quantizers.codebook_initialization import deterministic_reservoir, run_deterministic_kmeans
+from quantizers.ema_vq import RecyclingEvent
 from training.checkpoint_selection import DynamicCheckpointSelector
 from training.phase_schedule import PhaseSchedule, PhaseState
 from utils.checkpoint import (
@@ -90,6 +97,35 @@ class _AdaptiveLossTerms:
     budget: torch.Tensor
     hardening: torch.Tensor
     tv: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _FineInitializationSettings:
+    """Validated train-only controls for deterministic fine VQ seeding."""
+
+    mode: str
+    sample_count: int
+    max_images: int
+    kmeans_iterations: int
+    kmeans_chunk_size: int
+    seed: int
+    deterministic: bool
+    centers_path: Path | None
+
+
+@dataclass(frozen=True)
+class _FineRecyclingSettings:
+    """Validated, opt-in constraints for post-step full-phase revival."""
+
+    enabled: bool
+    phases: tuple[str, ...]
+    start_step: int
+    interval_steps: int
+    ema_count_threshold: float
+    max_fraction_per_event: float
+    candidate_pool_multiplier: int
+    revived_cluster_size: float
+    seed: int
 
 
 class WarmupCosineScheduler:
@@ -621,6 +657,11 @@ class FixedVQTrainer:
             self.model,
         )
         self._gate_reinitialized_on_init = False
+        self._fine_initialization = _read_fine_initialization_settings(config, self.model)
+        self._fine_recycling = _read_fine_recycling_settings(config, self.model)
+        self._checkpoint_source_phase: str | None = None
+        self._initialization_checkpoint_path: Path | None = None
+        self._resume_from_full_start = False
         (
             self._adaptive_gate_mode,
             self._adaptive_gate_threshold,
@@ -671,6 +712,7 @@ class FixedVQTrainer:
         self.scaler = _make_grad_scaler(self.amp_enabled)
         self._train_log: JsonlLogger | None = None
         self._epoch_log: JsonlLogger | None = None
+        self._recycling_log: JsonlLogger | None = None
 
     def fit(
         self,
@@ -694,6 +736,9 @@ class FixedVQTrainer:
         self._validate_loaders(loaders)
         self._train_log = JsonlLogger(self.settings.output_dir / "logs" / "train.jsonl")
         self._epoch_log = JsonlLogger(self.settings.output_dir / "logs" / "epochs.jsonl")
+        self._recycling_log = JsonlLogger(
+            self.settings.output_dir / "logs" / "codebook_recycling.jsonl"
+        )
 
         start_epoch = 0
         global_step = 0
@@ -723,7 +768,16 @@ class FixedVQTrainer:
                 )
             _restore_dataloader_state(loaders, saved_loader_state)
             self._restore_checkpoint_metadata(checkpoint)
-            start_epoch = completed_epoch + 1
+            self._checkpoint_source_phase = checkpoint.get("phase_name") if isinstance(
+                checkpoint.get("phase_name"), str
+            ) else None
+            lifecycle = checkpoint.get("metadata", {}).get("codebook_lifecycle", {}) if isinstance(
+                checkpoint.get("metadata"), Mapping
+            ) else {}
+            self._resume_from_full_start = bool(
+                isinstance(lifecycle, Mapping) and lifecycle.get("full_start_initialized") is True
+            )
+            start_epoch = completed_epoch if self._resume_from_full_start else completed_epoch + 1
             self.logger.info(
                 "Resumed %s training from epoch %d at optimizer step %d",
                 self.config["model"]["name"],
@@ -735,6 +789,12 @@ class FixedVQTrainer:
         completed_epoch = start_epoch - 1
         for epoch in range(start_epoch, self.settings.epochs):
             phase_state = self._phase_state_for_epoch(epoch)
+            self._maybe_initialize_fine_codebook(
+                phase_state=phase_state,
+                epoch=epoch,
+                global_step=global_step,
+                loaders=loaders,
+            )
             self._set_adaptive_gate_trainability(phase_state)
             train_metrics, global_step = self._train_epoch(
                 loaders["train"],
@@ -906,6 +966,10 @@ class FixedVQTrainer:
                 )
                 if self._optimizer_step_succeeded():
                     global_step += 1
+                    self._maybe_recycle_fine_codes(
+                        phase_state=active_phase_state,
+                        global_step=global_step,
+                    )
                 self.optimizer.zero_grad(set_to_none=True)
 
             with torch.no_grad():
@@ -962,6 +1026,244 @@ class FixedVQTrainer:
                 dead_code_usage_threshold=self.settings.dead_code_usage_threshold
             ),
             global_step,
+        )
+
+    def _maybe_recycle_fine_codes(
+        self,
+        *,
+        phase_state: PhaseState | None,
+        global_step: int,
+    ) -> None:
+        """Perform one auditable post-step fine-code revival only in full training."""
+        if not isinstance(self.model, AdaptiveCFRVQ) or phase_state is None:
+            return
+        settings = self._fine_recycling
+        if (
+            not settings.enabled
+            or phase_state.phase_name not in settings.phases
+            or phase_state.phase_name != "full"
+            or global_step < settings.start_step
+        ):
+            return
+        last = int(self.model.fine_quantizer.last_recycling_step.item())
+        if last >= 0 and global_step - last < settings.interval_steps:
+            return
+        features = self.model.fine_quantizer.latest_valid_features()
+        if features is None:
+            return
+        event = self.model.fine_quantizer.recycle_dead_codes(
+            features,
+            phase=phase_state.phase_name,
+            global_step=global_step,
+            enabled=True,
+            ema_count_threshold=settings.ema_count_threshold,
+            max_fraction_per_event=settings.max_fraction_per_event,
+            candidate_pool_multiplier=settings.candidate_pool_multiplier,
+            revived_cluster_size=settings.revived_cluster_size,
+            seed=settings.seed,
+        )
+        if event is not None:
+            self._write_recycling_event(event, phase_state)
+
+    def _write_recycling_event(self, event: RecyclingEvent, phase_state: PhaseState) -> None:
+        """Append a machine-readable record without pretending recycling is a loss."""
+        if self._recycling_log is None:
+            raise RuntimeError("codebook recycling logger was not initialized")
+        self._recycling_log.write(
+            {
+                "global_step": event.global_step,
+                "phase": phase_state.phase_name,
+                "revived_code_ids": list(event.code_ids),
+                "revive_count": event.revive_count,
+                "old_counts": list(event.old_counts),
+                "candidate_errors": list(event.candidate_errors),
+                "dead_count_before": event.dead_count_before,
+                "dead_count_after": event.dead_count_after,
+                "active_code_count_before": event.active_count_before,
+                "active_code_count_after": event.active_count_after,
+                "fine_quantization_error_before": event.quantization_error_before,
+                "fine_quantization_error_after": event.quantization_error_after,
+                "seed_state_summary": hashlib.sha256(
+                    f"{self._fine_recycling.seed}:{event.global_step}".encode("ascii")
+                ).hexdigest(),
+                "run_id": self.settings.output_dir.name,
+            }
+        )
+
+    def _maybe_initialize_fine_codebook(
+        self,
+        *,
+        phase_state: PhaseState | None,
+        epoch: int,
+        global_step: int,
+        loaders: Mapping[str, DataLoader[Any]],
+    ) -> None:
+        """Seed fine EMA exactly once at the train-only coarse-to-full boundary."""
+        if not isinstance(self.model, AdaptiveCFRVQ) or phase_state is None:
+            return
+        settings = self._fine_initialization
+        fine = self.model.fine_quantizer
+        if phase_state.phase_name != "full" or settings.mode != "kmeans":
+            return
+        if bool(fine.initialization_completed.item()):
+            return
+        if self._checkpoint_source_phase in {"full", "dynamic", "static"}:
+            self.logger.warning(
+                "Fine codebook is uninitialized in a legacy %s checkpoint; refusing "
+                "to run k-means mid/full-resume. Start a new branch from coarse_end.pt.",
+                self._checkpoint_source_phase,
+            )
+            return
+
+        source_loader = build_codebook_init_loader(
+            self.config,
+            Path(_require_mapping(self.config, "data", "data")["manifest_dir"]) / "train.jsonl",
+        )
+        provenance: dict[str, object]
+        centers: torch.Tensor
+        counts: torch.Tensor
+        inertia_history: list[float]
+        artifact_path = settings.centers_path
+        if artifact_path is not None:
+            payload = torch.load(artifact_path, map_location="cpu", weights_only=True)
+            if not isinstance(payload, Mapping):
+                raise ValueError("initialization centers artifact must be a mapping")
+            centers = payload.get("centers")
+            counts = payload.get("counts")
+            if not isinstance(centers, torch.Tensor) or not isinstance(counts, torch.Tensor):
+                raise ValueError("initialization centers artifact requires centers and counts tensors")
+            inertia_history = [float(value) for value in payload.get("inertia_history", [])]
+            provenance = {
+                "source": "existing_centers_artifact",
+                "centers_artifact": str(artifact_path.resolve()),
+            }
+        else:
+            sample_batches: list[torch.Tensor] = []
+            with canonical_inference_context(self.model, self.device):
+                for batch in source_loader:
+                    images = self._images_from_batch(batch, split="codebook_init").float()
+                    z_f = self.model.encoder(images)
+                    z_c = self.model.coarse_head(z_f)
+                    coarse = self.model.coarse_quantizer(z_c)
+                    base = self.model.coarse_upsampler(coarse.quantized)
+                    residual = z_f - base.detach()
+                    sample_batches.append(
+                        residual.permute(0, 2, 3, 1).reshape(-1, self.model.embedding_dim)
+                        .detach()
+                        .float()
+                        .cpu()
+                    )
+            samples = deterministic_reservoir(
+                sample_batches,
+                sample_count=settings.sample_count,
+                seed=settings.seed,
+            )
+            result = run_deterministic_kmeans(
+                samples,
+                self.model.fine_codebook_size,
+                iterations=settings.kmeans_iterations,
+                chunk_size=settings.kmeans_chunk_size,
+                seed=settings.seed,
+            )
+            centers, counts = result.centers, result.counts
+            inertia_history = list(result.inertia_history)
+            quantiles = torch.quantile(samples.norm(dim=1), torch.tensor([0.0, 0.25, 0.5, 0.75, 1.0]))
+            provenance = {
+                "source": "deterministic_train_residuals",
+                "sample_count": int(samples.shape[0]),
+                "source_image_count": int(getattr(source_loader, "codebook_init_source_image_count")),
+                "train_manifest_hash": str(getattr(source_loader, "codebook_init_manifest_hash")),
+                "sample_id_hash": hashlib.sha256(
+                    "".join(getattr(source_loader, "codebook_init_sample_ids")).encode("utf-8")
+                ).hexdigest(),
+                "embedding_dim": int(samples.shape[1]),
+                "residual_norm": {
+                    "mean": float(samples.norm(dim=1).mean().item()),
+                    "std": float(samples.norm(dim=1).std(unbiased=False).item()),
+                    "quantiles": [float(value) for value in quantiles.tolist()],
+                },
+                "seed": settings.seed,
+                "kmeans_iterations": settings.kmeans_iterations,
+                "kmeans_chunk_size": settings.kmeans_chunk_size,
+                "inertia_history": inertia_history,
+            }
+        self.model.train()
+        fine.initialize_codebook_from_centers(
+            centers,
+            counts,
+            mode="kmeans",
+            step=global_step,
+        )
+        centers_bytes = centers.detach().float().cpu().contiguous().numpy().tobytes(order="C")
+        centers_hash = hashlib.sha256(centers_bytes).hexdigest()
+        logs_dir = self.settings.output_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        center_artifact = logs_dir / "initial_centers.pt"
+        torch.save(
+            {
+                "centers": centers.detach().cpu().float(),
+                "counts": counts.detach().cpu().long(),
+                "inertia_history": inertia_history,
+                "initial_centers_sha256": centers_hash,
+            },
+            center_artifact,
+        )
+        provenance.update(
+            {
+                "initialization_mode": "kmeans",
+                "initialization_step": global_step,
+                "initial_centers_sha256": centers_hash,
+                "initialization_hash": fine.initialization_hash_hex,
+                "center_artifact": str(center_artifact),
+                "git_commit": _git_commit_or_unknown(),
+                "coarse_checkpoint_sha256": self._coarse_checkpoint_hash(),
+            }
+        )
+        _write_json(self.settings.output_dir / "codebook_initialization_samples.json", provenance)
+        _write_json(logs_dir / "codebook_initialization.json", provenance)
+        self._save_full_start_initialized(
+            epoch=epoch,
+            global_step=global_step,
+            loaders=loaders,
+            phase_state=phase_state,
+        )
+        self.logger.info(
+            "Initialized fine EMA codebook from deterministic residual k-means: %s",
+            centers_hash,
+        )
+
+    def _coarse_checkpoint_hash(self) -> str | None:
+        """Return the local common coarse checkpoint digest when available."""
+        candidate = self.settings.output_dir / "checkpoints" / "coarse_end.pt"
+        if candidate.is_file():
+            return _file_sha256(candidate)
+        if self._initialization_checkpoint_path is not None:
+            return _file_sha256(self._initialization_checkpoint_path)
+        return None
+
+    def _save_full_start_initialized(
+        self,
+        *,
+        epoch: int,
+        global_step: int,
+        loaders: Mapping[str, DataLoader[Any]],
+        phase_state: PhaseState,
+    ) -> None:
+        """Write the post-kmeans/pre-update checkpoint needed for idempotent resume."""
+        checkpoint_dir = self.settings.output_dir / "checkpoints"
+        save_checkpoint(
+            checkpoint_dir / "full_start_initialized.pt",
+            model=self.model,
+            optimizer=self.optimizer,
+            scheduler=self.scheduler,
+            scaler=self.scaler,
+            epoch=epoch,
+            global_step=global_step,
+            config=self.config,
+            best_metric=float("inf"),
+            dataloader_state=_capture_dataloader_state(loaders),
+            phase_state=phase_state.as_checkpoint_fields(self._adaptive_gate_threshold),
+            metadata=self._checkpoint_metadata(full_start_initialized=True),
         )
 
     def _validate_epoch(
@@ -1393,6 +1695,29 @@ class FixedVQTrainer:
             phase_state=checkpoint_phase_state,
             metadata=metadata,
         )
+        if (
+            isinstance(self.model, AdaptiveCFRVQ)
+            and phase_state is not None
+            and phase_state.phase_name == "coarse"
+            and self._phase_schedule is not None
+            and phase_state.epoch_in_phase == self._phase_schedule.coarse_epochs - 1
+        ):
+            # This is the only branch source for full-only codebook pilots.  It
+            # contains the pre-full random fine table and untouched fine EMA.
+            save_checkpoint(
+                checkpoint_dir / "coarse_end.pt",
+                model=self.model,
+                optimizer=self.optimizer,
+                scheduler=self.scheduler,
+                scaler=self.scaler,
+                epoch=epoch,
+                global_step=global_step,
+                config=self.config,
+                best_metric=best_metric,
+                dataloader_state=dataloader_state,
+                phase_state=checkpoint_phase_state,
+                metadata=metadata,
+            )
         if is_best:
             save_checkpoint(
                 checkpoint_dir / "best.pt",
@@ -1428,12 +1753,29 @@ class FixedVQTrainer:
             # dynamic branches must expose the same constrained selection.
             shutil.copy2(best_budget_path, checkpoint_dir / "best.pt")
 
-    def _checkpoint_metadata(self) -> dict[str, object]:
+    def _checkpoint_metadata(
+        self,
+        *,
+        full_start_initialized: bool = False,
+    ) -> dict[str, object]:
         """Return additive checkpoint metadata for branch and selector resume."""
         metadata: dict[str, object] = {
             "initialization": {
                 "gate_reinitialized_on_init": self._gate_reinitialized_on_init,
-            }
+            },
+            "codebook_lifecycle": {
+                "fine_initialization_completed": (
+                    bool(self.model.fine_quantizer.initialization_completed.item())
+                    if isinstance(self.model, AdaptiveCFRVQ)
+                    else False
+                ),
+                "fine_initialization_hash": (
+                    self.model.fine_quantizer.initialization_hash_hex
+                    if isinstance(self.model, AdaptiveCFRVQ)
+                    else None
+                ),
+                "full_start_initialized": full_start_initialized,
+            },
         }
         if self._dynamic_checkpoint_selector is not None:
             metadata["dynamic_checkpoint_selector"] = (
@@ -1463,6 +1805,16 @@ class FixedVQTrainer:
                     "must be bool"
                 )
             self._gate_reinitialized_on_init = gate_reinitialized
+        lifecycle = metadata.get("codebook_lifecycle")
+        if lifecycle is not None:
+            if not isinstance(lifecycle, Mapping):
+                raise ValueError("checkpoint metadata.codebook_lifecycle must be a mapping")
+            completed = lifecycle.get("fine_initialization_completed")
+            full_start = lifecycle.get("full_start_initialized")
+            if type(completed) is not bool or type(full_start) is not bool:
+                raise ValueError(
+                    "checkpoint metadata.codebook_lifecycle lifecycle flags must be bool"
+                )
         if self._dynamic_checkpoint_selector is not None:
             selector_state = metadata.get("dynamic_checkpoint_selector")
             if not isinstance(selector_state, Mapping):
@@ -1611,6 +1963,9 @@ class FixedVQTrainer:
     def _initialize_model_from_checkpoint(self, checkpoint_path: Path) -> None:
         """Load compatible model/EMA weights while retaining fresh run state."""
         checkpoint = load_checkpoint(checkpoint_path, map_location="cpu")
+        self._initialization_checkpoint_path = checkpoint_path
+        phase = checkpoint.get("phase_name")
+        self._checkpoint_source_phase = phase if isinstance(phase, str) else None
         checkpoint_config = checkpoint.get("config")
         if not isinstance(checkpoint_config, Mapping):
             raise ValueError("initialization checkpoint config must be a mapping")
@@ -1729,6 +2084,122 @@ def _read_reinitialize_gate_on_init(
     if type(value) is not bool:
         raise TypeError("train.reinitialize_gate_on_init must be bool")
     return value
+
+
+def _read_fine_initialization_settings(
+    config: Mapping[str, Any],
+    model: FixedVQVAE | AdaptiveCFRVQ,
+) -> _FineInitializationSettings:
+    """Read optional fine-only initialization settings without changing old configs."""
+    defaults = _FineInitializationSettings(
+        mode="random",
+        sample_count=32768,
+        max_images=512,
+        kmeans_iterations=10,
+        kmeans_chunk_size=4096,
+        seed=42,
+        deterministic=True,
+        centers_path=None,
+    )
+    if not isinstance(model, AdaptiveCFRVQ) or "quantizer" not in config:
+        return defaults
+    quantizer = _require_mapping(config, "quantizer", "quantizer")
+    fine = _optional_mapping(quantizer, "fine")
+    initialization = _optional_mapping(fine, "initialization")
+    if not initialization:
+        return defaults
+    mode = initialization.get("mode", defaults.mode)
+    if not isinstance(mode, str) or mode not in {"random", "kmeans"}:
+        raise ValueError("quantizer.fine.initialization.mode must be random or kmeans")
+    deterministic = initialization.get("deterministic", defaults.deterministic)
+    if type(deterministic) is not bool:
+        raise TypeError("quantizer.fine.initialization.deterministic must be bool")
+    centers_raw = initialization.get("centers_path")
+    if centers_raw is not None and (not isinstance(centers_raw, (str, Path)) or not str(centers_raw)):
+        raise ValueError("quantizer.fine.initialization.centers_path must be a path or null")
+    return _FineInitializationSettings(
+        mode=mode,
+        sample_count=_positive_int(initialization.get("sample_count", defaults.sample_count), "quantizer.fine.initialization.sample_count"),
+        max_images=_positive_int(initialization.get("max_images", defaults.max_images), "quantizer.fine.initialization.max_images"),
+        kmeans_iterations=_positive_int(initialization.get("kmeans_iterations", defaults.kmeans_iterations), "quantizer.fine.initialization.kmeans_iterations"),
+        kmeans_chunk_size=_positive_int(initialization.get("kmeans_chunk_size", defaults.kmeans_chunk_size), "quantizer.fine.initialization.kmeans_chunk_size"),
+        seed=_nonnegative_int(initialization.get("seed", defaults.seed), "quantizer.fine.initialization.seed"),
+        deterministic=deterministic,
+        centers_path=None if centers_raw is None else Path(centers_raw).expanduser().resolve(),
+    )
+
+
+def _read_fine_recycling_settings(
+    config: Mapping[str, Any],
+    model: FixedVQVAE | AdaptiveCFRVQ,
+) -> _FineRecyclingSettings:
+    """Read opt-in recycle limits; defaults are a strict no-op."""
+    defaults = _FineRecyclingSettings(False, ("full",), 200, 100, 0.5, 0.05, 4, 1.0, 42)
+    if not isinstance(model, AdaptiveCFRVQ) or "quantizer" not in config:
+        return defaults
+    quantizer = _require_mapping(config, "quantizer", "quantizer")
+    fine = _optional_mapping(quantizer, "fine")
+    recycling = _optional_mapping(fine, "recycling")
+    if not recycling:
+        return defaults
+    enabled = recycling.get("enabled", defaults.enabled)
+    if type(enabled) is not bool:
+        raise TypeError("quantizer.fine.recycling.enabled must be bool")
+    raw_phases = recycling.get("phases", list(defaults.phases))
+    if not isinstance(raw_phases, (list, tuple)) or not raw_phases or any(
+        not isinstance(value, str) for value in raw_phases
+    ):
+        raise ValueError("quantizer.fine.recycling.phases must be a nonempty string sequence")
+    phases = tuple(raw_phases)
+    if phases != ("full",):
+        raise ValueError("quantizer.fine.recycling.phases may contain only full")
+    fraction = _positive_float(
+        recycling.get("max_fraction_per_event", defaults.max_fraction_per_event),
+        "quantizer.fine.recycling.max_fraction_per_event",
+    )
+    if fraction > 0.05:
+        raise ValueError("quantizer.fine.recycling.max_fraction_per_event must not exceed 0.05")
+    return _FineRecyclingSettings(
+        enabled=enabled,
+        phases=phases,
+        start_step=_nonnegative_int(recycling.get("start_step", defaults.start_step), "quantizer.fine.recycling.start_step"),
+        interval_steps=_positive_int(recycling.get("interval_steps", defaults.interval_steps), "quantizer.fine.recycling.interval_steps"),
+        ema_count_threshold=_finite_nonnegative_float(recycling.get("ema_count_threshold", defaults.ema_count_threshold), "quantizer.fine.recycling.ema_count_threshold"),
+        max_fraction_per_event=fraction,
+        candidate_pool_multiplier=_positive_int(recycling.get("candidate_pool_multiplier", defaults.candidate_pool_multiplier), "quantizer.fine.recycling.candidate_pool_multiplier"),
+        revived_cluster_size=_positive_float(recycling.get("revived_cluster_size", defaults.revived_cluster_size), "quantizer.fine.recycling.revived_cluster_size"),
+        seed=_nonnegative_int(recycling.get("seed", defaults.seed), "quantizer.fine.recycling.seed"),
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    """Hash a local artifact in bounded chunks for provenance only."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _git_commit_or_unknown() -> str:
+    """Return a local source revision without making provenance fatal to training."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).resolve().parents[1],
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return completed.stdout.strip() or "unknown"
+
+
+def _write_json(path: Path, value: Mapping[str, object]) -> None:
+    """Write deterministic indentation-only lifecycle provenance JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dict(value), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _build_dynamic_checkpoint_selector(
