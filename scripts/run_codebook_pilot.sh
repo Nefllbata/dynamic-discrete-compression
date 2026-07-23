@@ -86,17 +86,17 @@ PY
 )"
 printf '%s\n' "${COARSE_SHA}" > "${PILOT_ROOT}/common_coarse_sha256.txt"
 
-RANDOM="${PILOT_ROOT}/random_baseline"
+RANDOM_BASELINE="${PILOT_ROOT}/random_baseline"
 KMEANS="${PILOT_ROOT}/kmeans_only"
 RECYCLE="${PILOT_ROOT}/kmeans_recycle"
-run_train "${RANDOM_CONFIG}" "${RANDOM}" --init-checkpoint "${COARSE_CHECKPOINT}"
+run_train "${RANDOM_CONFIG}" "${RANDOM_BASELINE}" --init-checkpoint "${COARSE_CHECKPOINT}"
 run_train "${KMEANS_CONFIG}" "${KMEANS}" --init-checkpoint "${COARSE_CHECKPOINT}"
 CENTERS="${KMEANS}/logs/initial_centers.pt"
 require_file "${CENTERS}" "k-means initial centers artifact"
 run_train "${RECYCLE_CONFIG}" "${RECYCLE}" --init-checkpoint "${COARSE_CHECKPOINT}" "quantizer.fine.initialization.centers_path=${CENTERS}"
 
 run_evaluate "${COARSE_CONFIG}" "${COARSE_CHECKPOINT}" val "${COMMON}/evaluations/val_full" --mode coarse
-for pair in "${RANDOM_CONFIG}:${RANDOM}" "${KMEANS_CONFIG}:${KMEANS}" "${RECYCLE_CONFIG}:${RECYCLE}"; do
+for pair in "${RANDOM_CONFIG}:${RANDOM_BASELINE}" "${KMEANS_CONFIG}:${KMEANS}" "${RECYCLE_CONFIG}:${RECYCLE}"; do
   config="${pair%%:*}"
   output="${pair#*:}"
   run_evaluate "${config}" "${output}/checkpoints/last.pt" val "${output}/evaluations/val_full" --mode full
