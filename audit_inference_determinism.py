@@ -266,15 +266,21 @@ def _stage_entries_for_mode(
 ) -> list[_SampleStages]:
     if mode == "canonical_microbatch1":
         packets = canonical_encode_batch(model, images, threshold, sample_ids)
-        return [
-            _SampleStages(
-                sample_id=sample_ids[index],
-                stages=canonical_stage_tensors(model, images[index : index + 1]),
-                packet_hash=packet_semantic_hash(packet),
-                token_count=64 + int(packet.fine_indices.size),
+        entries: list[_SampleStages] = []
+        for index, packet in enumerate(packets):
+            stages = canonical_stage_tensors(model, images[index : index + 1])
+            # ``canonical_stage_tensors`` intentionally exposes raw scores;
+            # the audit alone applies its immutable calibrated comparison.
+            stages["hard_mask"] = stages["gate_scores"] >= threshold
+            entries.append(
+                _SampleStages(
+                    sample_id=sample_ids[index],
+                    stages=stages,
+                    packet_hash=packet_semantic_hash(packet),
+                    token_count=64 + int(packet.fine_indices.size),
+                )
             )
-            for index, packet in enumerate(packets)
-        ]
+        return entries
     return _batch_stages(model, images, sample_ids, threshold)
 
 
