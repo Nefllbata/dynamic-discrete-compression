@@ -319,7 +319,16 @@ def run_final_audit(root: str | Path, *, device: str | torch.device) -> dict[str
     shared_config = _load_config_for_checkpoint(shared_path)
     shared_coarse = _evaluate(config=shared_config, checkpoint=shared_path, split="test", output=pilot_root / "test" / "shared_coarse", device=runtime_device, mode="coarse")
     shared_full = _evaluate(config=shared_config, checkpoint=shared_path, split="test", output=pilot_root / "test" / "shared_full", device=runtime_device, mode="full")
-    dynamic_usage = _collect_usage(dynamic_model, dynamic_config, manifest_dir, runtime_device, gate_mode="dynamic", threshold=threshold, assignment_scope="all_candidates")
+    dynamic_usage = _collect_usage(
+        dynamic_model,
+        dynamic_config,
+        manifest_dir,
+        runtime_device,
+        gate_mode="dynamic",
+        threshold=threshold,
+        assignment_scope="all_candidates",
+        split="test",
+    )
     token_std = float(dynamic["metrics"]["token_std"])
     hard_rate = float(dynamic["metrics"]["gate_rate"])
     codec_pass = float(dynamic["metrics"].get("direct_packet_max_abs_error", math.inf)) == 0.0
@@ -365,8 +374,26 @@ def run_final_audit(root: str | Path, *, device: str | torch.device) -> dict[str
 
 def _evaluate(*, config: Mapping[str, Any], checkpoint: Path, split: str, output: Path, device: torch.device, mode: str, calibrate: bool = False, threshold_file: Path | None = None, official: bool = False) -> dict[str, object]:
     """Call the existing non-mutating evaluator and normalize its result."""
+    # A pilot audit can be interrupted after a long canonical packet pass.
+    # Reuse only a *complete* evaluator artifact; an incomplete directory is
+    # deliberately rejected rather than silently overwritten.  This preserves
+    # the validation-only decision while making the orchestration script safe
+    # to resume after an infrastructure interruption.
+    metrics_path = output / "metrics.json"
+    per_image_path = output / "per_image.csv"
+    calibration_path = output / "threshold_calibration.json"
     if output.exists():
-        raise FileExistsError(f"audit output already exists: '{output}'")
+        if metrics_path.is_file() and per_image_path.is_file() and (not calibrate or calibration_path.is_file()):
+            metrics = _read_json(metrics_path)
+            return {
+                "metrics": metrics,
+                "metrics_path": str(metrics_path),
+                "per_image_path": str(per_image_path),
+                "threshold_calibration_path": str(calibration_path) if calibrate else None,
+            }
+        raise FileExistsError(
+            f"audit output exists but is incomplete; preserve it and choose a new output path: '{output}'"
+        )
     result = evaluate_checkpoint(
         config, checkpoint, split=split, output_dir=output, device=device, gate_mode=mode,
         calibrate_threshold=calibrate, threshold_file=threshold_file,
@@ -397,13 +424,26 @@ def _allocation(model: AdaptiveCFRVQ, config: Mapping[str, Any], manifest_dir: P
     return {"allocation_status": str(result["allocation_status"]), **result}
 
 
-def _collect_usage(model: AdaptiveCFRVQ, config: Mapping[str, Any], manifest_dir: Path, device: torch.device, *, gate_mode: str, assignment_scope: str, threshold: float | None = None) -> dict[str, Any]:
+def _collect_usage(
+    model: AdaptiveCFRVQ,
+    config: Mapping[str, Any],
+    manifest_dir: Path,
+    device: torch.device,
+    *,
+    gate_mode: str,
+    assignment_scope: str,
+    threshold: float | None = None,
+    split: str = "val",
+) -> dict[str, Any]:
+    """Aggregate code assignments on exactly the requested evaluation split."""
     audit_config = deepcopy(dict(config))
     audit_config["data"] = dict(audit_config["data"])
     audit_config["data"]["manifest_dir"] = str(manifest_dir)
     audit_config["data"]["batch_size"] = 1
     audit_config["data"]["num_workers"] = 0
-    loader = build_dataloaders(audit_config)["val"]
+    if split not in {"val", "test"}:
+        raise ValueError("usage collection split must be val or test")
+    loader = build_dataloaders(audit_config)[split]
     with canonical_inference_context(model, device):
         return collect_fine_codebook_usage(
             model, [loader], device=device, gate_mode=gate_mode, threshold=threshold,
