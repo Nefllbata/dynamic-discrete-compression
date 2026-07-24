@@ -408,6 +408,19 @@ def _evaluate(*, config: Mapping[str, Any], checkpoint: Path, split: str, output
 
 def _allocation(model: AdaptiveCFRVQ, config: Mapping[str, Any], manifest_dir: Path, device: torch.device, threshold: float, *, output: Path, split: str, bootstrap_draws: int) -> dict[str, object]:
     """Run one B=1 deterministic allocation audit without touching EMA buffers."""
+    summary_path = output / "summary.json"
+    if summary_path.is_file():
+        # As with evaluator artifacts, reuse only a complete prior audit on
+        # resume.  The summary is the canonical machine-readable result of
+        # ``run_allocation_controls`` and avoids recomputing 400 image pairs.
+        summary = _read_json(summary_path)
+        if "allocation_status" not in summary:
+            raise DynamicCodebookPilotError(f"allocation summary is incomplete: '{summary_path}'")
+        return summary
+    if output.exists():
+        raise FileExistsError(
+            f"allocation output exists but has no complete summary; preserve it and choose a new path: '{output}'"
+        )
     audit_config = deepcopy(dict(config))
     audit_config["data"] = dict(audit_config["data"])
     audit_config["data"]["manifest_dir"] = str(manifest_dir)
