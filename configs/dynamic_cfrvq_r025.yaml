@@ -85,6 +85,7 @@ checkpoint:
 
 quantizer:
   fine:
+    dynamic_update_policy: selected_ema
     initialization:
       mode: kmeans
       sample_count: 32768
