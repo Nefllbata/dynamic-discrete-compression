@@ -82,6 +82,28 @@ budget:
   lambda_hard: 0.01
   lambda_tv: 0.0
 
+quantizer:
+  fine:
+    initialization:
+      mode: kmeans
+      sample_count: 32768
+      max_images: 512
+      kmeans_iterations: 10
+      kmeans_chunk_size: 4096
+      seed: 42
+      deterministic: true
+      centers_path: null
+    recycling:
+      enabled: false
+      phases: [full]
+      start_step: 200
+      interval_steps: 100
+      ema_count_threshold: 0.5
+      max_fraction_per_event: 0.05
+      candidate_pool_multiplier: 4
+      revived_cluster_size: 1.0
+      seed: 42
+
 checkpoint:
   max_soft_rate_error: 0.03
   dynamic_selection_metric: reconstruction_loss

@@ -1,0 +1,124 @@
+# Intent registry only.  Results are never encoded here; a verifier may promote
+# an entry only after every declared required output exists externally.
+experiments:
+  - experiment_id: tiny_dynamic_codebook_pilot
+    purpose: Verify the selected K-means-only shared codebook before dynamic branching.
+    dataset_name: Tiny-ImageNet engineering pilot
+    config_path: configs/pilot_tinyimagenet/shared.yaml
+    parent_checkpoint: none
+    expected_phase: coarse_then_full
+    required_outputs: [resolved_config.yaml, checkpoints/coarse_end.pt, checkpoints/shared_full_best.pt]
+    optional_outputs: [logs/codebook_initialization.json, logs/codebook_recycling.jsonl]
+    status: not_run
+    selected_for_report: false
+    notes: Engineering pilot only; never copy metrics into a final report.
+  - experiment_id: target_compatibility_pilot
+    purpose: Confirm target-dataset manifests and selected initialization run without changing architecture.
+    dataset_name: mini-ImageNet or ImageNet subset
+    config_path: configs/pilot_target/compatibility.yaml
+    parent_checkpoint: none
+    expected_phase: coarse_then_full
+    required_outputs: [resolved_config.yaml, checkpoints/coarse_end.pt, checkpoints/shared_full_best.pt]
+    optional_outputs: [logs/codebook_initialization.json]
+    status: not_run
+    selected_for_report: false
+    notes: Uses only local target data supplied by the operator.
+  - experiment_id: submission_fixed256
+    purpose: Independent 256-token fixed VQ baseline.
+    dataset_name: target_dataset
+    config_path: configs/fixed_vq.yaml
+    parent_checkpoint: none
+    expected_phase: fixed
+    required_outputs: [resolved_config.yaml, checkpoints/fixed_best.pt, metrics.json, per_image.csv]
+    optional_outputs: [reconstructions]
+    status: not_run
+    selected_for_report: false
+    notes: Independent baseline.
+  - experiment_id: submission_shared
+    purpose: Shared adaptive coarse/full training with K-means fine initialization.
+    dataset_name: target_dataset
+    config_path: configs/shared_adaptive_pretrain.yaml
+    parent_checkpoint: none
+    expected_phase: coarse_then_full
+    required_outputs: [resolved_config.yaml, checkpoints/coarse_end.pt, checkpoints/shared_full_best.pt]
+    optional_outputs: [checkpoints/full_start_initialized.pt]
+    status: not_run
+    selected_for_report: false
+    notes: Parent for dynamic and static branches.
+  - experiment_id: submission_static192
+    purpose: Static 192-token payload control.
+    dataset_name: target_dataset
+    config_path: configs/static_cfrvq_192.yaml
+    parent_checkpoint: submission_shared:shared_full_best.pt
+    expected_phase: static
+    required_outputs: [resolved_config.yaml, checkpoints/static_best.pt, metrics.json, per_image.csv]
+    optional_outputs: [reconstructions]
+    status: not_run
+    selected_for_report: false
+    notes: Mask side information is zero by construction.
+  - experiment_id: submission_static200
+    purpose: Static total-bit-matched control.
+    dataset_name: target_dataset
+    config_path: configs/static_cfrvq_200.yaml
+    parent_checkpoint: submission_shared:shared_full_best.pt
+    expected_phase: static
+    required_outputs: [resolved_config.yaml, checkpoints/static_best.pt, metrics.json, per_image.csv]
+    optional_outputs: [reconstructions]
+    status: not_run
+    selected_for_report: false
+    notes: Mask side information is zero by construction.
+  - experiment_id: submission_dynamic_r050
+    purpose: Canonical dynamic target-rate 0.50 experiment.
+    dataset_name: target_dataset
+    config_path: configs/dynamic_cfrvq_r050.yaml
+    parent_checkpoint: submission_shared:shared_full_best.pt
+    expected_phase: dynamic
+    required_outputs: [resolved_config.yaml, checkpoints/dynamic_best_budget.pt, checkpoint_selection.json, metrics.json, per_image.csv]
+    optional_outputs: [threshold_calibration.json, encode_manifest.json]
+    status: not_run
+    selected_for_report: false
+    notes: Official metrics must originate from TokenPacket decode.
+  - experiment_id: submission_dynamic_r025
+    purpose: Canonical dynamic target-rate 0.25 experiment.
+    dataset_name: target_dataset
+    config_path: configs/dynamic_cfrvq_r025.yaml
+    parent_checkpoint: submission_shared:shared_full_best.pt
+    expected_phase: dynamic
+    required_outputs: [resolved_config.yaml, checkpoints/dynamic_best_budget.pt, checkpoint_selection.json, metrics.json, per_image.csv]
+    optional_outputs: [threshold_calibration.json, encode_manifest.json]
+    status: not_run
+    selected_for_report: false
+    notes: Test data never selects threshold or checkpoint.
+  - experiment_id: submission_dynamic_r075
+    purpose: Canonical dynamic target-rate 0.75 experiment.
+    dataset_name: target_dataset
+    config_path: configs/dynamic_cfrvq_r075.yaml
+    parent_checkpoint: submission_shared:shared_full_best.pt
+    expected_phase: dynamic
+    required_outputs: [resolved_config.yaml, checkpoints/dynamic_best_budget.pt, checkpoint_selection.json, metrics.json, per_image.csv]
+    optional_outputs: [threshold_calibration.json, encode_manifest.json]
+    status: not_run
+    selected_for_report: false
+    notes: Test data never selects threshold or checkpoint.
+  - experiment_id: submission_codebook_random_ablation
+    purpose: Explicit random fine-codebook initialization ablation.
+    dataset_name: target_dataset
+    config_path: configs/pilot_codebook/full_random.yaml
+    parent_checkpoint: submission_shared:coarse_end.pt
+    expected_phase: full
+    required_outputs: [resolved_config.yaml, checkpoints/shared_full_best.pt, metrics.json, per_image.csv]
+    optional_outputs: [codebook_lifecycle.json]
+    status: not_run
+    selected_for_report: false
+    notes: Ablation only; random mode is not the production default.
+  - experiment_id: submission_seed_repeat
+    purpose: Independent selected-pipeline seed repeat.
+    dataset_name: target_dataset
+    config_path: configs/dynamic_cfrvq_r050.yaml
+    parent_checkpoint: submission_shared:shared_full_best.pt
+    expected_phase: dynamic
+    required_outputs: [resolved_config.yaml, checkpoints/dynamic_best_budget.pt, checkpoint_selection.json, metrics.json, per_image.csv]
+    optional_outputs: [threshold_calibration.json]
+    status: not_run
+    selected_for_report: false
+    notes: Use an explicit seed override and preserve its resolved config.

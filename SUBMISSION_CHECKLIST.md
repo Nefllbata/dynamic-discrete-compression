@@ -18,6 +18,8 @@ manifest 仍为 `not_run`，不得把 CPU smoke 的随机模型输出当作实�
 
 - [ ] CA-CFRVQ 配置使用 `gate.initial_rate=0.5`。
 - [ ] dynamic 分支从 shared pretrain 初始化并记录 gate 重置元数据。
+- [ ] release 配置使用 deterministic K-means-only fine 初始化，并明确关闭 recycling。
+- [ ] `full_start_initialized.pt` 记录 fine-centre hash，且未在 resume 时重复初始化。
 
 ## Budget
 
@@ -61,6 +63,8 @@ manifest 仍为 `not_run`，不得把 CPU smoke 的随机模型输出当作实�
 - [ ] `audit/environment.json`、`audit/preflight.json` 和原始日志已在提交外安全归档。
 - [ ] `python scripts/preflight_audit.py` 全部核心命令返回 0。
 - [ ] `python scripts/check_submission.py --root . --strict` 无阻断项。
+- [ ] 正式 checkpoint 满足 `docs/checkpoint_contract.md` 的 schema 和 config/model hash 校验。
+- [ ] `experiments/registry.yaml` 中只有实际验证过 required outputs 的条目可标为 `completed`。
 
 ## Packaging
 

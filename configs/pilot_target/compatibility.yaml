@@ -1,0 +1,94 @@
+experiment:
+  name: target_compatibility_pilot
+  description: Target-dataset compatibility pilot template; set only local data paths at invocation.
+  comparison_group: target_readiness
+project:
+  output_dir: outputs/pilot_target/compatibility
+inference:
+  profile: canonical
+  canonical_microbatch_size: 1
+  require_float32_model: true
+  allow_legacy_threshold_file: false
+  official_metrics_from_packets: true
+data:
+  root: data/images
+  manifest_dir: data/manifests
+  image_size: 128
+  num_classes: 100
+  max_train_per_class: 200
+  max_val_per_class: 25
+  max_test_per_class: 25
+  batch_size: 32
+  num_workers: 4
+  seed: 42
+train:
+  seed: 42
+  amp: true
+  epochs: 8
+  learning_rate: 0.0001
+  betas: [0.9, 0.99]
+  weight_decay: 0.0001
+  warmup_epochs: 1
+  min_learning_rate: 0.0
+  gradient_clip_norm: 1.0
+  accumulate_steps: 1
+  log_interval: 10
+  max_reconstructions: 8
+  reinitialize_gate_on_init: false
+  phases:
+    coarse_epochs: 3
+    full_epochs: 5
+    dynamic_epochs: 0
+    dynamic_ramp_epochs: 0
+loss:
+  ssim_weight: 0.2
+metrics:
+  dead_code_usage_threshold: 0.00001
+evaluation:
+  max_reconstructions: 8
+tokenization:
+  side_bits: 64
+model:
+  name: adaptive_cfrvq
+  embedding_dim: 128
+  coarse_codebook_size: 512
+  fine_codebook_size: 512
+  ema_decay: 0.99
+  commitment_beta: 0.25
+  dead_code_threshold: 1.0
+  gate:
+    initial_rate: 0.5
+    output_weight_std: 0.02
+    temperature: 1.0
+    threshold: 0.5
+    mode: dynamic
+budget:
+  mode: target
+  target_rate_final: 0.5
+  lambda_budget_final: 10.0
+  lambda_hard: 0.01
+  lambda_tv: 0.0
+checkpoint:
+  max_soft_rate_error: 0.03
+  dynamic_selection_metric: reconstruction_loss
+quantizer:
+  fine:
+    initialization:
+      mode: kmeans
+      sample_count: 32768
+      max_images: 512
+      kmeans_iterations: 10
+      kmeans_chunk_size: 4096
+      seed: 42
+      deterministic: true
+      centers_path: null
+    recycling:
+      enabled: false
+      phases: [full]
+      start_step: 200
+      interval_steps: 100
+      ema_count_threshold: 0.5
+      max_fraction_per_event: 0.05
+      candidate_pool_multiplier: 4
+      revived_cluster_size: 1.0
+      seed: 42

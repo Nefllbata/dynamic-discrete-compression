@@ -47,6 +47,7 @@ from utils.checkpoint import (
     save_checkpoint,
     validate_checkpoint_compatibility,
 )
+from utils.checkpoint_contract import checkpoint_stage_filename
 from utils.config import save_resolved_config
 from utils.logging import JsonlLogger, save_reconstruction_grid
 
@@ -1719,8 +1720,9 @@ class FixedVQTrainer:
                 metadata=metadata,
             )
         if is_best:
+            best_path = checkpoint_dir / "best.pt"
             save_checkpoint(
-                checkpoint_dir / "best.pt",
+                best_path,
                 model=self.model,
                 optimizer=self.optimizer,
                 scheduler=self.scheduler,
@@ -1733,6 +1735,17 @@ class FixedVQTrainer:
                 phase_state=checkpoint_phase_state,
                 metadata=metadata,
             )
+            if isinstance(self.model, FixedVQVAE):
+                shutil.copy2(
+                    best_path,
+                    checkpoint_dir / checkpoint_stage_filename("fixed_vq", None),
+                )
+            elif phase_state is not None and phase_state.phase_name in {"full", "static"}:
+                shutil.copy2(
+                    best_path,
+                    checkpoint_dir
+                    / checkpoint_stage_filename("adaptive_cfrvq", phase_state.phase_name),
+                )
         if is_budget_best:
             best_budget_path = checkpoint_dir / "best_budget.pt"
             save_checkpoint(
@@ -1752,6 +1765,10 @@ class FixedVQTrainer:
             # ``best.pt`` remains for consumers of the historic interface, but
             # dynamic branches must expose the same constrained selection.
             shutil.copy2(best_budget_path, checkpoint_dir / "best.pt")
+            shutil.copy2(
+                best_budget_path,
+                checkpoint_dir / checkpoint_stage_filename("adaptive_cfrvq", "dynamic"),
+            )
 
     def _checkpoint_metadata(
         self,
@@ -1760,6 +1777,11 @@ class FixedVQTrainer:
     ) -> dict[str, object]:
         """Return additive checkpoint metadata for branch and selector resume."""
         metadata: dict[str, object] = {
+            "coarse_checkpoint_sha256": (
+                self._coarse_checkpoint_hash()
+                if isinstance(self.model, AdaptiveCFRVQ)
+                else None
+            ),
             "initialization": {
                 "gate_reinitialized_on_init": self._gate_reinitialized_on_init,
             },

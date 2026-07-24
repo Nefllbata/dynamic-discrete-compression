@@ -1,0 +1,8 @@
+# Reference fragment only.  Official calibration, encoding, and reporting use
+# this profile; training AMP remains an independent training-time setting.
+inference:
+  profile: canonical
+  canonical_microbatch_size: 1
+  require_float32_model: true
+  allow_legacy_threshold_file: false
+  official_metrics_from_packets: true

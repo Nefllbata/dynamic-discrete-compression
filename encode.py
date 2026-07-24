@@ -26,6 +26,7 @@ from inference.canonical import canonical_encode_batch
 from inference.profile import canonical_profile, profile_from_config, validate_inference_config
 from train import build_model
 from utils.checkpoint import load_checkpoint, validate_checkpoint_compatibility
+from utils.checkpoint_contract import validate_checkpoint_contract
 from utils.config import load_config
 from utils.logging import configure_console_logger
 
@@ -90,7 +91,12 @@ def encode_input(
         raise ValueError("inference_profile must be 'canonical' or 'fast'")
     if official and profile_name != "canonical":
         raise ValueError("--official encoding requires --inference-profile canonical")
-    model = _load_adaptive_model(config, checkpoint_path, runtime_device)
+    model = _load_adaptive_model(
+        config,
+        checkpoint_path,
+        runtime_device,
+        require_current_contract=official,
+    )
     if threshold_file is not None:
         from evaluate import _load_threshold_file, _validate_threshold_payload
 
@@ -257,6 +263,8 @@ def _load_adaptive_model(
     config: Mapping[str, Any],
     checkpoint_path: str | Path,
     device: torch.device,
+    *,
+    require_current_contract: bool = False,
 ) -> AdaptiveCFRVQ:
     """Restore only compatible adaptive model weights for codec inference."""
     if not isinstance(config, Mapping):
@@ -266,6 +274,12 @@ def _load_adaptive_model(
     if not isinstance(checkpoint_config, Mapping):  # Defensive after checkpoint validation.
         raise ValueError("checkpoint config must be a mapping")
     validate_checkpoint_compatibility(checkpoint_config, config)
+    if require_current_contract:
+        validate_checkpoint_contract(
+            checkpoint,
+            expected_config=config,
+            require_current_schema=True,
+        )
     model = build_model(config)
     if not isinstance(model, AdaptiveCFRVQ):
         raise ValueError("encode.py requires model.name='adaptive_cfrvq'")

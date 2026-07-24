@@ -51,6 +51,7 @@ from inference.canonical import (
 from inference.profile import canonical_profile, profile_from_config, validate_inference_config
 from train import build_model
 from utils.checkpoint import load_checkpoint, validate_checkpoint_compatibility
+from utils.checkpoint_contract import validate_checkpoint_contract
 from utils.config import load_config
 from utils.logging import configure_console_logger
 
@@ -298,11 +299,17 @@ def evaluate_checkpoint(
 
     checkpoint_payload = load_checkpoint(checkpoint_path, map_location="cpu")
     checkpoint_sha256 = file_sha256(checkpoint_path)
-    active_config["_runtime_checkpoint_sha256"] = checkpoint_sha256
     checkpoint_config = checkpoint_payload["config"]
     if not isinstance(checkpoint_config, Mapping):  # Defensive after checkpoint validation.
         raise ValueError("checkpoint config must be a mapping")
     validate_checkpoint_compatibility(checkpoint_config, active_config)
+    if official:
+        validate_checkpoint_contract(
+            checkpoint_payload,
+            expected_config=active_config,
+            require_current_schema=True,
+        )
+    active_config["_runtime_checkpoint_sha256"] = checkpoint_sha256
 
     loaders = build_dataloaders(active_config)
     loader = loaders.get(selected_split)
@@ -1089,7 +1096,10 @@ def _checkpoint_model_hash(model: FixedVQVAE | AdaptiveCFRVQ) -> str:
         digest.update(name.encode("utf-8"))
         digest.update(str(value.dtype).encode("ascii"))
         digest.update(json.dumps(tuple(value.shape)).encode("ascii"))
-        digest.update(value.view(torch.uint8).numpy().tobytes(order="C"))
+        # Scalar EMA lifecycle buffers cannot be reinterpreted with
+        # ``view(torch.uint8)``.  NumPy preserves contiguous scalar and dense
+        # tensor bytes while dtype and shape are already part of this hash.
+        digest.update(value.numpy().tobytes(order="C"))
     return digest.hexdigest()
 
 

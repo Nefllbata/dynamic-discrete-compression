@@ -111,6 +111,42 @@ def test_lambda_ablations_keep_the_r050_architecture_and_only_change_lambda() ->
         assert config["budget"]["lambda_budget_final"] == lambda_value
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        ROOT / "configs" / "shared_adaptive_pretrain.yaml",
+        ROOT / "configs" / "dynamic_cfrvq_r025.yaml",
+        ROOT / "configs" / "dynamic_cfrvq_r050.yaml",
+        ROOT / "configs" / "dynamic_cfrvq_r075.yaml",
+        ROOT / "configs" / "static_cfrvq_192.yaml",
+        ROOT / "configs" / "static_cfrvq_200.yaml",
+        ROOT / "configs" / "ablations" / "lambda_budget_2.yaml",
+        ROOT / "configs" / "ablations" / "lambda_budget_10.yaml",
+        ROOT / "configs" / "ablations" / "lambda_budget_50.yaml",
+        ROOT / "configs" / "pilot_codebook" / "full_kmeans.yaml",
+        ROOT / "configs" / "pilot_tinyimagenet" / "shared.yaml",
+        ROOT / "configs" / "pilot_target" / "compatibility.yaml",
+    ],
+)
+def test_adaptive_defaults_use_kmeans_only_fine_codebook(path: Path) -> None:
+    """Production and pilot defaults retain K-means and disable recycling."""
+    config = load_config(str(path))
+    fine = config["quantizer"]["fine"]
+    assert config["model"]["embedding_dim"] == 128
+    assert config["model"]["fine_codebook_size"] == 512
+    assert fine["initialization"] == {
+        "mode": "kmeans",
+        "sample_count": 32768,
+        "max_images": 512,
+        "kmeans_iterations": 10,
+        "kmeans_chunk_size": 4096,
+        "seed": 42,
+        "deterministic": True,
+        "centers_path": None,
+    }
+    assert fine["recycling"]["enabled"] is False
+
+
 def test_experiment_manifest_is_complete_unique_and_contains_no_results() -> None:
     """The matrix documents intent and artifacts without fabricated metrics."""
     manifest_path = ROOT / "experiments" / "manifest.yaml"

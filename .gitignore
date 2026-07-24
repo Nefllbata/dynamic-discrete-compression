@@ -2,6 +2,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.worktrees/
+*.tmp
 
 # Local environments and editor state
 .venv/
@@ -17,6 +19,8 @@ outputs/
 *.pth
 *.ckpt
 *.npz
+*.safetensors
+events.out.tfevents*
 
 # Generated local audit evidence (audit/README.md is tracked)
 audit/environment.json

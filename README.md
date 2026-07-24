@@ -1,5 +1,29 @@
 # Dynamic Discrete Compression
 
+## Frozen experiment default
+
+The release default for every adaptive/shared experiment is deterministic
+**K-means-only** fine-codebook initialization: Kf=512, D=128, 32,768 residual
+samples from at most 512 train images, 10 chunked K-means iterations, seed 42.
+Fine dead-code recycling remains an explicit, tested experimental feature but
+is disabled by default. Tiny-ImageNet is an engineering pilot only; formal
+results must use mini-ImageNet or an ImageNet subset.
+
+Training may use AMP. Official threshold calibration, dynamic encoding, and
+reported evaluation use canonical FP32 inference and TokenPacket decode. Fast
+batched inference is exploratory only. Checkpoints, datasets, outputs, audit
+artifacts, and token files are external experiment artifacts and must not be
+committed.
+
+```bash
+python scripts/validate_run_contract.py \
+  --config configs/pilot_tinyimagenet/shared.yaml --mode train
+```
+
+See [experiment pipeline](docs/experiment_pipeline.md) and
+[checkpoint contract](docs/checkpoint_contract.md) before running the shared,
+static, dynamic, fixed, or target-dataset stages.
+
 ## Official dynamic inference
 
 Training may use AMP, but official dynamic threshold calibration, encoding, and

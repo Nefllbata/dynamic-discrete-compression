@@ -15,6 +15,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from utils.checkpoint_contract import build_checkpoint_contract
+
 
 _REQUIRED_CHECKPOINT_FIELDS = frozenset(
     {
@@ -273,8 +275,21 @@ def save_checkpoint(
         payload["dataloader"] = copied_dataloader_state
     if copied_phase_state is not None:
         payload.update(copied_phase_state)
-    if copied_metadata is not None:
-        payload["metadata"] = copied_metadata
+    # New checkpoints always carry provenance.  Existing readers still accept
+    # legacy payloads without this additive metadata field.
+    contract_metadata: dict[str, object] = (
+        {} if copied_metadata is None else copied_metadata
+    )
+    phase_name = None if copied_phase_state is None else str(copied_phase_state["phase_name"])
+    contract_metadata["checkpoint_contract"] = build_checkpoint_contract(
+        config=copied_config,
+        model_state=payload["model"],
+        epoch=epoch,
+        global_step=global_step,
+        phase=phase_name,
+        metadata=contract_metadata,
+    )
+    payload["metadata"] = contract_metadata
 
     try:
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)

@@ -6,7 +6,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 SHARED_CONFIG="${REPO_ROOT}/configs/shared_adaptive_pretrain.yaml"
 SHARED_OUTPUT="${OUTPUT_ROOT}/shared_adaptive_pretrain"
 SHARED_LAST="${SHARED_OUTPUT}/checkpoints/last.pt"
-SHARED_PRETRAIN="${SHARED_OUTPUT}/checkpoints/shared_pretrain.pt"
+SHARED_PRETRAIN="${SHARED_OUTPUT}/checkpoints/shared_full_best.pt"
 BRANCH_CONFIGS=(
   "${REPO_ROOT}/configs/dynamic_cfrvq_r025.yaml"
   "${REPO_ROOT}/configs/dynamic_cfrvq_r050.yaml"
@@ -31,7 +31,7 @@ if [[ "${RESUME}" == "1" ]]; then
 else
   require_fresh_output "${SHARED_OUTPUT}"
   run_command "${PYTHON}" "${REPO_ROOT}/train.py" --config "${SHARED_CONFIG}" --device "${DEVICE}" "${SHARED_OVERRIDES[@]}"
-  run_command cp "${SHARED_LAST}" "${SHARED_PRETRAIN}"
+  run_command test -f "${SHARED_PRETRAIN}"
 fi
 
 for index in "${!BRANCH_CONFIGS[@]}"; do

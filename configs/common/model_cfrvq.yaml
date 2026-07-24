@@ -1,0 +1,23 @@
+# Reference fragment only: production configs remain self-contained because the
+# project intentionally does not implement YAML inheritance.
+model:
+  name: adaptive_cfrvq
+  embedding_dim: 128
+  coarse_codebook_size: 512
+  fine_codebook_size: 512
+  ema_decay: 0.99
+  commitment_beta: 0.25
+  dead_code_threshold: 1.0
+
+quantizer:
+  fine:
+    initialization:
+      mode: kmeans
+      sample_count: 32768
+      max_images: 512
+      kmeans_iterations: 10
+      kmeans_chunk_size: 4096
+      seed: 42
+      deterministic: true
+    recycling:
+      enabled: false

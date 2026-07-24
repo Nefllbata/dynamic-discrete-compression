@@ -21,7 +21,7 @@ evaluate_fixed_or_static() {
   require_resume_checkpoint "${checkpoint}"
   print_config "${config}" "${overrides[@]}"
   require_fresh_output "${output_dir}"
-  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --device "${DEVICE}" --output-dir "${output_dir}" "${overrides[@]}"
+  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --device "${DEVICE}" --official --output-dir "${output_dir}" "${overrides[@]}"
 }
 
 evaluate_dynamic() {
@@ -54,14 +54,14 @@ evaluate_dynamic() {
   require_fresh_output "${val_dir}"
   run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split val --device "${DEVICE}" --calibrate-threshold --output-dir "${val_dir}" "${overrides[@]}"
   require_fresh_output "${test_dir}"
-  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --device "${DEVICE}" --threshold-file "${val_dir}/threshold_calibration.json" --output-dir "${test_dir}" "${overrides[@]}"
+  run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --device "${DEVICE}" --threshold-file "${val_dir}/threshold_calibration.json" --official --output-dir "${test_dir}" "${overrides[@]}"
 }
 
 evaluate_endpoint() {
   local mode="$1"
   local output_dir="${EVALUATION_ROOT}/shared_pretrain_${mode}/test"
   local config="${REPO_ROOT}/configs/shared_adaptive_pretrain.yaml"
-  local checkpoint="${OUTPUT_ROOT}/shared_adaptive_pretrain/checkpoints/shared_pretrain.pt"
+  local checkpoint="${OUTPUT_ROOT}/shared_adaptive_pretrain/checkpoints/shared_full_best.pt"
   local overrides=("${BASE_OVERRIDES[@]}" "project.output_dir=${OUTPUT_ROOT}/shared_adaptive_pretrain")
   require_file "${config}" "shared endpoint configuration"
   require_resume_checkpoint "${checkpoint}"
@@ -70,12 +70,12 @@ evaluate_endpoint() {
   run_command "${PYTHON}" "${REPO_ROOT}/evaluate.py" --config "${config}" --checkpoint "${checkpoint}" --split test --mode "${mode}" --device "${DEVICE}" --output-dir "${output_dir}" "${overrides[@]}"
 }
 
-evaluate_fixed_or_static "${REPO_ROOT}/configs/fixed_vq.yaml" fixed_vq "${OUTPUT_ROOT}/fixed_vq/checkpoints/best.pt"
-evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r025.yaml" dynamic_cfrvq_r025 "${OUTPUT_ROOT}/dynamic_cfrvq_r025/checkpoints/best_budget.pt"
-evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r050.yaml" dynamic_cfrvq_r050 "${OUTPUT_ROOT}/dynamic_cfrvq_r050/checkpoints/best_budget.pt"
-evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r075.yaml" dynamic_cfrvq_r075 "${OUTPUT_ROOT}/dynamic_cfrvq_r075/checkpoints/best_budget.pt"
-evaluate_fixed_or_static "${REPO_ROOT}/configs/static_cfrvq_192.yaml" static_cfrvq_192 "${OUTPUT_ROOT}/static_cfrvq_192/checkpoints/best.pt"
-evaluate_fixed_or_static "${REPO_ROOT}/configs/static_cfrvq_200.yaml" static_cfrvq_200 "${OUTPUT_ROOT}/static_cfrvq_200/checkpoints/best.pt"
+evaluate_fixed_or_static "${REPO_ROOT}/configs/fixed_vq.yaml" fixed_vq "${OUTPUT_ROOT}/fixed_vq/checkpoints/fixed_best.pt"
+evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r025.yaml" dynamic_cfrvq_r025 "${OUTPUT_ROOT}/dynamic_cfrvq_r025/checkpoints/dynamic_best_budget.pt"
+evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r050.yaml" dynamic_cfrvq_r050 "${OUTPUT_ROOT}/dynamic_cfrvq_r050/checkpoints/dynamic_best_budget.pt"
+evaluate_dynamic "${REPO_ROOT}/configs/dynamic_cfrvq_r075.yaml" dynamic_cfrvq_r075 "${OUTPUT_ROOT}/dynamic_cfrvq_r075/checkpoints/dynamic_best_budget.pt"
+evaluate_fixed_or_static "${REPO_ROOT}/configs/static_cfrvq_192.yaml" static_cfrvq_192 "${OUTPUT_ROOT}/static_cfrvq_192/checkpoints/static_best.pt"
+evaluate_fixed_or_static "${REPO_ROOT}/configs/static_cfrvq_200.yaml" static_cfrvq_200 "${OUTPUT_ROOT}/static_cfrvq_200/checkpoints/static_best.pt"
 evaluate_endpoint coarse
 evaluate_endpoint full
 
