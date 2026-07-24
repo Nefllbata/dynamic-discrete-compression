@@ -539,15 +539,34 @@ class EMAVectorQuantizer(nn.Module):
         self,
         z: torch.Tensor,
         mask: torch.Tensor | None = None,
+        *,
+        ema_mask: torch.Tensor | None = None,
+        update_ema: bool = True,
     ) -> QuantizerOutput:
-        """Quantize floating NCHW latents and update EMA state only in training.
+        """Quantize floating NCHW latents and optionally update EMA state.
 
         Every spatial position receives an index and a straight-through code
-        vector. A supplied mask controls only the positions contributing to the
-        commitment loss, usage/perplexity, and EMA update.
+        vector. ``mask`` controls commitment, usage and perplexity.  By default
+        it also controls EMA updates, retaining the original public
+        ``forward(z, mask=None)`` behavior.  ``ema_mask`` is an additive
+        training-only override for EMA assignment statistics; it permits a
+        residual VQ codebook to observe all candidate features while its
+        reconstruction/commitment objective remains selected-only.
+
+        ``update_ema=False`` freezes the embedding and both EMA sufficient
+        statistics without changing nearest-neighbour assignment, commitment,
+        or straight-through gradients.  Evaluation never updates EMA regardless
+        of either mask.
         """
         batch, channels, height, width = self._validate_input(z)
         valid: torch.Tensor = _normalise_mask(mask, (batch, height, width), z.device)
+        ema_valid: torch.Tensor = (
+            valid
+            if ema_mask is None
+            else _normalise_mask(ema_mask, (batch, height, width), z.device)
+        )
+        if type(update_ema) is not bool:
+            raise TypeError("update_ema must be bool")
         flat: torch.Tensor = z.permute(0, 2, 3, 1).reshape(-1, channels)
 
         distance_input: torch.Tensor = flat.float()
@@ -601,10 +620,13 @@ class EMAVectorQuantizer(nn.Module):
             )
             commitment_loss = self.commitment_beta * commitment_residual.square().mean()
 
-            if self.training:
-                with torch.no_grad():
-                    self._latest_valid_features = flat[valid_flat].detach().float().clone()
-                    self._update_ema(valid_indices, flat[valid_flat])
+        ema_valid_flat: torch.Tensor = ema_valid.reshape(-1)
+        ema_indices: torch.LongTensor = flat_indices[ema_valid_flat]
+        if self.training and update_ema and ema_indices.numel() > 0:
+            with torch.no_grad():
+                ema_features = flat[ema_valid_flat]
+                self._latest_valid_features = ema_features.detach().float().clone()
+                self._update_ema(ema_indices, ema_features)
 
         return QuantizerOutput(
             quantized=quantized,

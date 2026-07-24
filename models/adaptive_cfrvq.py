@@ -33,6 +33,9 @@ _FINE_GRID_SIZE = (16, 16)
 _GATE_MODES = frozenset({"coarse", "full", "dynamic", "static"})
 _COARSE_TOKEN_COUNT = 64
 _FINE_TOKENS_PER_GROUP = 4
+_FINE_DYNAMIC_UPDATE_POLICIES = frozenset(
+    {"selected_ema", "all_candidate_ema", "frozen_fine"}
+)
 
 
 @dataclass
@@ -66,6 +69,7 @@ class AdaptiveCFRVQ(nn.Module):
         gate_temperature: float = 1.0,
         gate_output_weight_std: float = 1e-3,
         reset_dead_codes: bool = False,
+        fine_dynamic_update_policy: str = "selected_ema",
     ) -> None:
         """Initialize independent coarse/fine EMA codebooks and a 8-by-8 gate."""
         super().__init__()
@@ -81,6 +85,13 @@ class AdaptiveCFRVQ(nn.Module):
             "coarse_codebook_size",
         )
         self.fine_codebook_size = _positive_int(fine_codebook_size, "fine_codebook_size")
+        if fine_dynamic_update_policy not in _FINE_DYNAMIC_UPDATE_POLICIES:
+            expected = ", ".join(sorted(_FINE_DYNAMIC_UPDATE_POLICIES))
+            raise ValueError(
+                "fine_dynamic_update_policy must be one of "
+                f"{expected}, got {fine_dynamic_update_policy!r}"
+            )
+        self.fine_dynamic_update_policy = fine_dynamic_update_policy
 
         self.encoder: Encoder = Encoder(embedding_dim=embedding_dim)
         self.coarse_head: nn.Conv2d = nn.Conv2d(
@@ -116,6 +127,10 @@ class AdaptiveCFRVQ(nn.Module):
             output_weight_std=gate_output_weight_std,
         )
         self.decoder: Decoder = Decoder(embedding_dim=embedding_dim)
+        # Ephemeral diagnostics only: these tensors are deliberately not
+        # buffers/state_dict entries and never participate in decoding.
+        self._latest_fine_candidate_indices: torch.LongTensor | None = None
+        self._latest_fine_selected_mask: torch.Tensor | None = None
 
     def forward(
         self,
@@ -160,7 +175,15 @@ class AdaptiveCFRVQ(nn.Module):
         )
         expanded_hard = _expand_groups(hard_groups)
         expanded_ste = _expand_groups(ste_groups)
-        fine = self.fine_quantizer(residual, mask=expanded_hard)
+        fine_ema_mask, update_fine_ema = self._fine_ema_controls(mode, expanded_hard)
+        fine = self.fine_quantizer(
+            residual,
+            mask=expanded_hard,
+            ema_mask=fine_ema_mask,
+            update_ema=update_fine_ema,
+        )
+        self._latest_fine_candidate_indices = fine.indices.detach()
+        self._latest_fine_selected_mask = expanded_hard[:, 0].detach().bool()
         z_q = base + expanded_ste * fine.quantized
         dense_indices = fine.indices.masked_fill(~expanded_hard[:, 0].bool(), -1)
         selected_groups = hard_groups[:, 0].sum(dim=(1, 2)).to(dtype=torch.long)
@@ -328,6 +351,47 @@ class AdaptiveCFRVQ(nn.Module):
         # algebra matches ``hard + probs - probs.detach()``, while left-to-right
         # floating-point addition can otherwise expose values like 0.99999994.
         return hard, hard + (gate_probs - gate_probs.detach())
+
+    def _fine_ema_controls(
+        self,
+        mode: str,
+        selected_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, bool]:
+        """Return EMA-only controls without changing residual-token semantics.
+
+        The selected hard mask always controls the fine commitment and final
+        latent.  Only dynamic/static training has a configurable observation
+        population for fine-codebook EMA: selected locations, all candidate
+        locations, or no updates.  Coarse/full retain the historic selected
+        behavior (all/full is naturally all locations), so shared pretraining
+        cannot accidentally inherit a dynamic-only freeze policy.
+        """
+        if mode not in {"dynamic", "static"}:
+            return None, True
+        if self.fine_dynamic_update_policy == "selected_ema":
+            return None, True
+        if self.fine_dynamic_update_policy == "all_candidate_ema":
+            return torch.ones_like(selected_mask, dtype=torch.bool), True
+        if self.fine_dynamic_update_policy == "frozen_fine":
+            return None, False
+        raise RuntimeError("validated fine dynamic update policy became invalid")
+
+    def latest_fine_assignment_counts(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return detached selected/all-candidate counts for training diagnostics.
+
+        This is intentionally a private-observation helper rather than a field
+        of :class:`AdaptiveOutput`: the frozen model output remains unchanged,
+        and the counts cannot be mistaken for serializable token payloads.
+        """
+        indices = self._latest_fine_candidate_indices
+        selected = self._latest_fine_selected_mask
+        if indices is None or selected is None:
+            raise RuntimeError("fine assignment diagnostics require one prior forward pass")
+        all_counts = torch.bincount(indices.reshape(-1), minlength=self.fine_codebook_size)
+        selected_counts = torch.bincount(
+            indices[selected], minlength=self.fine_codebook_size
+        )
+        return selected_counts.detach(), all_counts.detach()
 
     def _validate_image(self, x: torch.Tensor) -> None:
         """Validate the shared strict 128px floating RGB NCHW model input contract."""

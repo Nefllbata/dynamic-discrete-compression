@@ -361,6 +361,8 @@ class _AdaptiveMetricAccumulator:
             "fine_path_grad_norm": 0.0,
         }
         self._gradient_count = 0
+        self._fine_selected_counts: torch.Tensor | None = None
+        self._fine_candidate_counts: torch.Tensor | None = None
 
     def update(
         self,
@@ -370,6 +372,7 @@ class _AdaptiveMetricAccumulator:
         losses: _AdaptiveLossTerms,
         reconstruction: ReconstructionLossOutput,
         metrics: ImageMetricOutput,
+        model: AdaptiveCFRVQ | None = None,
         gradient_diagnostics: Mapping[str, float] | None = None,
     ) -> None:
         """Record one batch using its actual hard groups and token totals."""
@@ -417,6 +420,21 @@ class _AdaptiveMetricAccumulator:
             gate_metrics.gate_probability_entropy.detach().float().item() * group_count
         )
         self._token_counts.append(output.token_count.detach().to(device="cpu", dtype=torch.float64))
+        if model is not None:
+            selected_counts, candidate_counts = model.latest_fine_assignment_counts()
+            selected_counts = selected_counts.detach().to(device="cpu", dtype=torch.long)
+            candidate_counts = candidate_counts.detach().to(device="cpu", dtype=torch.long)
+            if self._fine_selected_counts is None:
+                self._fine_selected_counts = torch.zeros_like(selected_counts)
+                self._fine_candidate_counts = torch.zeros_like(candidate_counts)
+            if (
+                self._fine_selected_counts.shape != selected_counts.shape
+                or self._fine_candidate_counts is None
+                or self._fine_candidate_counts.shape != candidate_counts.shape
+            ):
+                raise ValueError("fine codebook size changed within one adaptive epoch")
+            self._fine_selected_counts.add_(selected_counts)
+            self._fine_candidate_counts.add_(candidate_counts)
         if gradient_diagnostics is not None:
             for name in self._gradient_sums:
                 value = gradient_diagnostics.get(name)
@@ -498,6 +516,17 @@ class _AdaptiveMetricAccumulator:
             + self._totals["fine_perplexity"] / self._sample_count
         )
         report["token_count"] = report["avg_tokens"]
+        if self._fine_selected_counts is not None and self._fine_candidate_counts is not None:
+            report.update(
+                {
+                    "fine_selected_active_code_count": int((self._fine_selected_counts > 0).sum().item()),
+                    "fine_all_candidate_active_code_count": int((self._fine_candidate_counts > 0).sum().item()),
+                    "fine_selected_aggregate_perplexity": _counts_perplexity(self._fine_selected_counts),
+                    "fine_all_candidate_aggregate_perplexity": _counts_perplexity(self._fine_candidate_counts),
+                    "fine_selected_zero_count_dead_fraction": float((self._fine_selected_counts == 0).float().mean().item()),
+                    "fine_all_candidate_zero_count_dead_fraction": float((self._fine_candidate_counts == 0).float().mean().item()),
+                }
+            )
         for name, value in self._gradient_sums.items():
             report[name] = (
                 None if self._gradient_count == 0 else value / self._gradient_count
@@ -515,6 +544,15 @@ def _ema_dead_code_fraction(
         return float(dead_code_fraction(ema_usage(ema_cluster_size), threshold).item())
     except ValueError:
         return None
+
+
+def _counts_perplexity(counts: torch.Tensor) -> float:
+    """Return empirical perplexity from whole-epoch assignment counts."""
+    total = int(counts.sum().item())
+    if total == 0:
+        return 0.0
+    probabilities = counts[counts > 0].to(dtype=torch.float64) / total
+    return float(torch.exp(-(probabilities * probabilities.log()).sum()).item())
 
 
 def _gate_probability_diagnostics(gate_probs: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -662,6 +700,7 @@ class FixedVQTrainer:
         self._fine_recycling = _read_fine_recycling_settings(config, self.model)
         self._checkpoint_source_phase: str | None = None
         self._initialization_checkpoint_path: Path | None = None
+        self._fine_reference_embedding: torch.Tensor | None = None
         self._resume_from_full_start = False
         (
             self._adaptive_gate_mode,
@@ -813,6 +852,18 @@ class FixedVQTrainer:
                 best_metric=best_metric,
                 phase_state=phase_state,
             )
+            if isinstance(self.model, AdaptiveCFRVQ) and self._fine_reference_embedding is not None:
+                drift = float(
+                    (
+                        self.model.fine_quantizer.embedding.weight.detach().float()
+                        - self._fine_reference_embedding
+                    )
+                    .norm(dim=1)
+                    .mean()
+                    .item()
+                )
+                train_metrics["fine_codebook_drift_l2"] = drift
+                val_metrics["fine_codebook_drift_l2"] = drift
             if phase_state is not None:
                 phase_metrics = self._phase_log_fields(phase_state)
                 train_metrics.update(phase_metrics)
@@ -984,6 +1035,7 @@ class FixedVQTrainer:
                         losses=losses,
                         reconstruction=reconstruction,
                         metrics=metric_output,
+                        model=self.model,
                         gradient_diagnostics=gradient_diagnostics,
                     )
                 else:
@@ -1337,6 +1389,7 @@ class FixedVQTrainer:
                         losses=losses,
                         reconstruction=reconstruction,
                         metrics=metric_output,
+                        model=self.model,
                     )
                 else:
                     perplexity, usage, token_count = self._output_statistics(output)
@@ -2002,6 +2055,10 @@ class FixedVQTrainer:
                 "initialization checkpoint model state is incompatible with the current model: "
                 f"{error}"
             ) from error
+        if isinstance(self.model, AdaptiveCFRVQ):
+            self._fine_reference_embedding = (
+                self.model.fine_quantizer.embedding.weight.detach().float().clone()
+            )
         if isinstance(self.model, AdaptiveCFRVQ) and self._reinitialize_gate_on_init:
             gate_config = _require_mapping(
                 _require_mapping(self.config, "model", "model"),

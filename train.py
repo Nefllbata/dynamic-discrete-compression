@@ -84,7 +84,7 @@ def build_model(config: Mapping[str, Any]) -> FixedVQVAE | AdaptiveCFRVQ:
     if model_name == "fixed_vq":
         return _build_fixed_vq(model_config)
     if model_name == "adaptive_cfrvq":
-        return _build_adaptive_cfrvq(model_config)
+        return _build_adaptive_cfrvq(model_config, config)
     raise ValueError(
         "Unsupported model.name "
         f"{model_name!r}; supported values are 'fixed_vq' and 'adaptive_cfrvq'"
@@ -128,7 +128,10 @@ def _build_fixed_vq(model_config: Mapping[str, Any]) -> FixedVQVAE:
     )
 
 
-def _build_adaptive_cfrvq(model_config: Mapping[str, Any]) -> AdaptiveCFRVQ:
+def _build_adaptive_cfrvq(
+    model_config: Mapping[str, Any],
+    config: Mapping[str, Any],
+) -> AdaptiveCFRVQ:
     """Validate and build the minimal CA-CFRVQ model configuration branch."""
     embedding_dim = _required_positive_int(model_config, "embedding_dim")
     if embedding_dim % 32 != 0:
@@ -163,6 +166,7 @@ def _build_adaptive_cfrvq(model_config: Mapping[str, Any]) -> AdaptiveCFRVQ:
             "Configuration field 'model.gate.mode' must be one of coarse, full, dynamic, static"
         )
     del threshold, mode  # Forward-time controls are read by the trainer.
+    dynamic_update_policy = _fine_dynamic_update_policy(config)
     return AdaptiveCFRVQ(
         embedding_dim=embedding_dim,
         coarse_codebook_size=coarse_codebook_size,
@@ -173,7 +177,29 @@ def _build_adaptive_cfrvq(model_config: Mapping[str, Any]) -> AdaptiveCFRVQ:
         gate_initial_rate=initial_rate,
         gate_temperature=temperature,
         gate_output_weight_std=output_weight_std,
+        fine_dynamic_update_policy=dynamic_update_policy,
     )
+
+
+def _fine_dynamic_update_policy(config: Mapping[str, Any]) -> str:
+    """Read the explicit fine-EMA population used only by dynamic/static runs."""
+    quantizer = config.get("quantizer")
+    if quantizer is None:
+        return "selected_ema"
+    if not isinstance(quantizer, Mapping):
+        raise ValueError("Configuration field 'quantizer' must be a mapping")
+    fine = quantizer.get("fine")
+    if fine is None:
+        return "selected_ema"
+    if not isinstance(fine, Mapping):
+        raise ValueError("Configuration field 'quantizer.fine' must be a mapping")
+    policy = fine.get("dynamic_update_policy", "selected_ema")
+    if policy not in {"selected_ema", "all_candidate_ema", "frozen_fine"}:
+        raise ValueError(
+            "Configuration field 'quantizer.fine.dynamic_update_policy' must be "
+            "one of selected_ema, all_candidate_ema, frozen_fine"
+        )
+    return policy
 
 
 def _required_gate_probability(gate: Mapping[str, Any], key: str) -> float:
