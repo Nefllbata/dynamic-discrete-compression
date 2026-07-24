@@ -29,7 +29,14 @@ STATIC_200_CONFIG="${REPO_ROOT}/configs/pilot_dynamic_codebook/static_200.yaml"
 for config in "${SELECTED_CONFIG}" "${ALL_CONFIG}" "${FROZEN_CONFIG}" "${STATIC_192_CONFIG}" "${STATIC_200_CONFIG}"; do
   require_file "${config}" "dynamic codebook pilot configuration"
 done
-require_fresh_output "${PILOT_ROOT}"
+if [[ "${RESUME}" == "1" ]]; then
+  if [[ -e "${PILOT_ROOT}" && ! -d "${PILOT_ROOT}" ]]; then
+    echo "pilot output path exists and is not a directory: ${PILOT_ROOT}" >&2
+    exit 2
+  fi
+else
+  require_fresh_output "${PILOT_ROOT}"
+fi
 announce_dry_run
 
 BATCH_SIZE="${PILOT_BATCH_SIZE:-16}"
@@ -45,10 +52,17 @@ run_train() {
   local config="$1"
   local output="$2"
   shift 2
-  require_fresh_output "${output}"
+  local resume_checkpoint="${output}/checkpoints/last.pt"
+  local checkpoint_args=()
+  if [[ "${RESUME}" == "1" && -f "${resume_checkpoint}" ]]; then
+    checkpoint_args=(--resume "${resume_checkpoint}")
+  else
+    require_fresh_output "${output}"
+    checkpoint_args=(--init-checkpoint "${SHARED_CHECKPOINT}")
+  fi
   print_config "${config}" "${BASE_OVERRIDES[@]}" "project.output_dir=${output}" "$@"
   run_command "${PYTHON}" "${REPO_ROOT}/train.py" --config "${config}" --device "${DEVICE}" \
-    --init-checkpoint "${SHARED_CHECKPOINT}" "${BASE_OVERRIDES[@]}" "project.output_dir=${output}" "$@"
+    "${checkpoint_args[@]}" "${BASE_OVERRIDES[@]}" "project.output_dir=${output}" "$@"
 }
 
 if [[ "${DRY_RUN}" == "1" ]]; then
@@ -65,10 +79,12 @@ run_command "${PYTHON}" "${REPO_ROOT}/audit_dynamic_codebook_pilot.py" \
   --root "${PILOT_ROOT}" --device "${DEVICE}" --verify-shared-checkpoint "${SHARED_CHECKPOINT}"
 
 mkdir -p "${PILOT_ROOT}"
+if [[ ! -f "${PILOT_ROOT}/pilot_metadata.json" ]]; then
 run_command "${PYTHON}" -c \
   "import json,sys; from pathlib import Path; out=Path(sys.argv[1]); out.write_text(json.dumps({'manifest_dir': str(Path(sys.argv[2]).resolve()), 'shared_checkpoint': str(Path(sys.argv[3]).resolve()), 'shared_checkpoint_sha256': sys.argv[4]}, indent=2)+'\\n', encoding='utf-8')" \
   "${PILOT_ROOT}/pilot_metadata.json" "${MANIFEST_DIR}" "${SHARED_CHECKPOINT}" \
   "$("${PYTHON}" -c "import hashlib,sys; p=sys.argv[1]; h=hashlib.sha256(); f=open(p,'rb'); [h.update(b) for b in iter(lambda:f.read(1048576),b'')]; print(h.hexdigest())" "${SHARED_CHECKPOINT}")"
+fi
 
 for pair in "selected_ema:${SELECTED_CONFIG}" "all_candidate_ema:${ALL_CONFIG}" "frozen_fine:${FROZEN_CONFIG}"; do
   label="${pair%%:*}"
