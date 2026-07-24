@@ -11,7 +11,7 @@ import torch
 from models.adaptive_cfrvq import AdaptiveCFRVQ
 from quantizers.ema_vq import EMAVectorQuantizer
 from utils.config import load_config
-from audit_dynamic_codebook_pilot import select_dynamic_policy
+from audit_dynamic_codebook_pilot import _write_current_code_metrics, select_dynamic_policy
 
 
 def _fine_state(model: AdaptiveCFRVQ) -> dict[str, torch.Tensor]:
@@ -184,3 +184,31 @@ def test_policy_selection_rejects_codebook_retention_failure() -> None:
     assert selected["selection_status"] == "repair_failed"
     assert selected["selected_policy"] is None
     assert "active_code_retention" in selected["rejection_reasons"]["selected_ema"]
+
+
+def test_unified_metric_table_skips_unavailable_optional_fixed_run(tmp_path: Path) -> None:
+    """The final audit table must not fabricate a missing fixed baseline row."""
+    output = tmp_path / "current_code_metrics.csv"
+    _write_current_code_metrics(
+        output,
+        {
+            "fixed": None,
+            "dynamic": {
+                "metrics": {
+                    "mse_mean": 0.01,
+                    "psnr_mean": 20.0,
+                    "ssim_mean": 0.5,
+                    "token_mean": 192.0,
+                    "mask_bits_mean": 64.0,
+                    "core_bits_mean": 1792.0,
+                    "official": True,
+                    "metric_source": "token_packet_decode",
+                },
+                "metrics_path": "dynamic/metrics.json",
+            },
+        },
+    )
+    rows = output.read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2
+    assert rows[1].startswith("dynamic,")
+    assert "fixed" not in rows[1]

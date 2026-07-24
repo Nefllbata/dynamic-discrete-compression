@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+import csv
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -279,7 +280,12 @@ def run_validation_audit(root: str | Path, *, device: str | torch.device) -> dic
     return selection
 
 
-def run_final_audit(root: str | Path, *, device: str | torch.device) -> dict[str, object]:
+def run_final_audit(
+    root: str | Path,
+    *,
+    device: str | torch.device,
+    fixed_checkpoint: str | Path | None = None,
+) -> dict[str, object]:
     """Run test evaluation after the validation decision and static branches exist."""
     pilot_root = _fresh_or_existing_root(root)
     selection = _read_json(pilot_root / "dynamic_policy_selection.json")
@@ -297,6 +303,19 @@ def run_final_audit(root: str | Path, *, device: str | torch.device) -> dict[str
         config=dynamic_config, checkpoint=dynamic_checkpoint, split="test",
         output=pilot_root / "test" / "selected_dynamic", device=runtime_device,
         mode="dynamic", threshold_file=threshold_path, official=True,
+    )
+    # Decode the packets written by the official pass independently.  The
+    # evaluator verifies filename/manifest ID agreement before it calls the
+    # decoder, so this is a genuine saved-token audit rather than a repeated
+    # forward reconstruction.
+    saved_token_decode = _evaluate(
+        config=dynamic_config,
+        checkpoint=dynamic_checkpoint,
+        split="test",
+        output=pilot_root / "test" / "saved_token_decode",
+        device=runtime_device,
+        mode="decode_from_saved_tokens",
+        tokens_path=pilot_root / "test" / "selected_dynamic" / "tokens",
     )
     dynamic_model = _load_model(dynamic_config, dynamic_checkpoint, runtime_device)
     threshold = _finite_number(_read_json(threshold_path).get("threshold"), "threshold")
@@ -319,6 +338,20 @@ def run_final_audit(root: str | Path, *, device: str | torch.device) -> dict[str
     shared_config = _load_config_for_checkpoint(shared_path)
     shared_coarse = _evaluate(config=shared_config, checkpoint=shared_path, split="test", output=pilot_root / "test" / "shared_coarse", device=runtime_device, mode="coarse")
     shared_full = _evaluate(config=shared_config, checkpoint=shared_path, split="test", output=pilot_root / "test" / "shared_full", device=runtime_device, mode="full")
+    fixed_result: Mapping[str, object] | None = None
+    if fixed_checkpoint is not None:
+        fixed_path = Path(fixed_checkpoint).expanduser().resolve()
+        fixed_config = _load_config_for_checkpoint(fixed_path)
+        fixed_config["data"] = dict(fixed_config["data"])
+        fixed_config["data"]["manifest_dir"] = str(manifest_dir)
+        fixed_result = _evaluate(
+            config=fixed_config,
+            checkpoint=fixed_path,
+            split="test",
+            output=pilot_root / "test" / "fixed",
+            device=runtime_device,
+            mode="fixed_vq",
+        )
     dynamic_usage = _collect_usage(
         dynamic_model,
         dynamic_config,
@@ -368,11 +401,28 @@ def run_final_audit(root: str | Path, *, device: str | torch.device) -> dict[str
             "static": {name: str(result["metrics_path"]) for name, result in static_results.items()},
         },
     }
+    _write_current_code_metrics(
+        pilot_root / "test" / "current_code_metrics.csv",
+        {
+            "fixed": fixed_result,
+            "shared_coarse": shared_coarse,
+            "shared_full": shared_full,
+            "selected_dynamic": dynamic,
+            "saved_token_decode": saved_token_decode,
+            "dynamic_full": dynamic_full,
+            "static_192": static_results["static_192"],
+            "static_200": static_results["static_200"],
+        },
+    )
+    decision["outputs"]["current_code_metrics"] = str(pilot_root / "test" / "current_code_metrics.csv")
+    decision["outputs"]["saved_token_decode"] = str(saved_token_decode["metrics_path"])
+    if fixed_result is not None:
+        decision["outputs"]["fixed"] = str(fixed_result["metrics_path"])
     _write_json(pilot_root / "decision.json", decision)
     return decision
 
 
-def _evaluate(*, config: Mapping[str, Any], checkpoint: Path, split: str, output: Path, device: torch.device, mode: str, calibrate: bool = False, threshold_file: Path | None = None, official: bool = False) -> dict[str, object]:
+def _evaluate(*, config: Mapping[str, Any], checkpoint: Path, split: str, output: Path, device: torch.device, mode: str, calibrate: bool = False, threshold_file: Path | None = None, tokens_path: Path | None = None, official: bool = False) -> dict[str, object]:
     """Call the existing non-mutating evaluator and normalize its result."""
     # A pilot audit can be interrupted after a long canonical packet pass.
     # Reuse only a *complete* evaluator artifact; an incomplete directory is
@@ -397,7 +447,7 @@ def _evaluate(*, config: Mapping[str, Any], checkpoint: Path, split: str, output
     result = evaluate_checkpoint(
         config, checkpoint, split=split, output_dir=output, device=device, gate_mode=mode,
         calibrate_threshold=calibrate, threshold_file=threshold_file,
-        inference_profile="canonical", official=official,
+        tokens_path=tokens_path, inference_profile="canonical", official=official,
     )
     return {
         "metrics": dict(result.metrics), "metrics_path": str(result.metrics_path),
@@ -578,6 +628,39 @@ def _write_json(path: Path, value: Mapping[str, object]) -> None:
     path.write_text(json.dumps(dict(value), indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def _write_current_code_metrics(
+    path: Path,
+    results: Mapping[str, Mapping[str, object] | None],
+) -> None:
+    """Write the unified, non-paired test table without inventing metrics."""
+    fields = (
+        "run", "mse", "psnr", "ssim", "token_mean", "mask_bits_mean",
+        "core_bits_mean", "official", "metric_source", "metrics_path",
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for name, result in results.items():
+            if result is None:
+                continue
+            metrics = result["metrics"]
+            if not isinstance(metrics, Mapping):  # Defensive after _evaluate.
+                raise DynamicCodebookPilotError(f"metrics are not a mapping for '{name}'")
+            writer.writerow({
+                "run": name,
+                "mse": metrics.get("mse_mean"),
+                "psnr": metrics.get("psnr_mean"),
+                "ssim": metrics.get("ssim_mean"),
+                "token_mean": metrics.get("token_mean"),
+                "mask_bits_mean": metrics.get("mask_bits_mean"),
+                "core_bits_mean": metrics.get("core_bits_mean"),
+                "official": metrics.get("official"),
+                "metric_source": metrics.get("metric_source"),
+                "metrics_path": result.get("metrics_path"),
+            })
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -606,6 +689,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--stage", choices=("validate", "final"), default="final")
     parser.add_argument("--verify-shared-checkpoint")
+    parser.add_argument("--fixed-checkpoint")
     return parser.parse_args(argv)
 
 
@@ -614,7 +698,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.verify_shared_checkpoint:
         print(json.dumps(verify_shared_input(shared_checkpoint=args.verify_shared_checkpoint), sort_keys=True))
         return 0
-    result = run_validation_audit(args.root, device=args.device) if args.stage == "validate" else run_final_audit(args.root, device=args.device)
+    result = (
+        run_validation_audit(args.root, device=args.device)
+        if args.stage == "validate"
+        else run_final_audit(args.root, device=args.device, fixed_checkpoint=args.fixed_checkpoint)
+    )
     print(json.dumps(result, sort_keys=True))
     return 0
 
