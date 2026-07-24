@@ -412,11 +412,21 @@ def _collect_usage(model: AdaptiveCFRVQ, config: Mapping[str, Any], manifest_dir
 
 
 def _load_config_for_checkpoint(checkpoint: Path) -> dict[str, Any]:
+    """Load a historical training config with evaluator-only compatibility defaults."""
     payload = load_checkpoint(checkpoint, map_location="cpu")
     config = payload.get("config")
     if not isinstance(config, Mapping):
         raise DynamicCodebookPilotError(f"checkpoint lacks config: '{checkpoint}'")
-    return deepcopy(dict(config))
+    resolved = deepcopy(dict(config))
+    # The selected shared-full pilot predates the optional evaluator section.
+    # These fields only bound visualization output; they do not alter model
+    # architecture, data transforms, checkpoint selection, or token semantics.
+    evaluation = resolved.get("evaluation")
+    if evaluation is None:
+        resolved["evaluation"] = {"max_reconstructions": 8}
+    elif not isinstance(evaluation, Mapping):
+        raise DynamicCodebookPilotError("checkpoint evaluation configuration must be a mapping")
+    return resolved
 
 
 def _load_model(config: Mapping[str, Any], checkpoint: Path, device: torch.device) -> AdaptiveCFRVQ:
